@@ -29,9 +29,12 @@ public sealed class BrowserEnvironment
         ProxyInForce = proxyInForce;
     }
 
+    /// <summary>The engine's data folder. Each browser profile is a folder in its EBWebView folder: the default one "Default", another WV2Profile_ and its name.</summary>
+    public static string UserDataFolder => Path.Combine(Settings.DataDir, "Profile");
+
     public static async Task<BrowserEnvironment> CreateAsync(Settings settings)
     {
-        string userDataFolder = Path.Combine(Settings.DataDir, "Profile");
+        string userDataFolder = UserDataFolder;
         Directory.CreateDirectory(userDataFolder);
 
         // Read beside the arguments, which read the same property, so what is recorded is
@@ -40,6 +43,8 @@ public sealed class BrowserEnvironment
         var options = new CoreWebView2EnvironmentOptions
         {
             AdditionalBrowserArguments = BuildBrowserArguments(settings),
+            // For uBlock Origin Lite (Blocking/UBlockLite.cs), the only extension Gergur loads.
+            AreBrowserExtensionsEnabled = settings.UBlockLite,
         };
         var core = await CoreWebView2Environment.CreateAsync(
             browserExecutableFolder: null, userDataFolder, options);
@@ -56,7 +61,6 @@ public sealed class BrowserEnvironment
     internal static string BuildBrowserArguments(Settings settings)
     {
         var flags = new List<string>();
-        var enableFeatures = new List<string>();
         var disableFeatures = new List<string>();
         if (settings.ProcessPerSite)
             flags.Add("--process-per-site");
@@ -66,8 +70,6 @@ public sealed class BrowserEnvironment
             disableFeatures.Add("SpareRendererForSitePerProcess");
         if (settings.DisableFedCm)
             disableFeatures.Add("FedCm");
-        if (settings.InactiveMemoryPressure)
-            enableFeatures.Add("msWebView2SimulateMemoryPressureWhenInactive");
         if (settings.V8ScavengerMaxMb > 0)
             flags.Add($"--js-flags=--scavenger_max_new_space_capacity_mb={settings.V8ScavengerMaxMb}");
         if (settings.StartWithProxy)
@@ -114,8 +116,6 @@ public sealed class BrowserEnvironment
             flags.Add($"--host-resolver-rules=\"{string.Join(" , ", resolver)}\"");
         }
         // Chromium honors only one instance of each feature switch, so join lists.
-        if (enableFeatures.Count > 0)
-            flags.Add("--enable-features=" + string.Join(',', enableFeatures));
         if (disableFeatures.Count > 0)
             flags.Add("--disable-features=" + string.Join(',', disableFeatures));
         if (!string.IsNullOrWhiteSpace(settings.ExtraBrowserArguments))
@@ -127,9 +127,13 @@ public sealed class BrowserEnvironment
     /// Creates a WebView2 control parented into <paramref name="host"/> and initialized
     /// on the shared environment. WebView2.Source must never be assigned before this
     /// completes - that triggers implicit init against a default, non-shared environment.
+    /// <paramref name="profile"/> is the browser profile (<see cref="Data.ProfileStore"/>), the
+    /// empty string for the default one, which is built exactly as before profiles existed.
     /// </summary>
-    public async Task<WebView2> CreateWebViewAsync(Control host, bool visible)
+    public async Task<WebView2> CreateWebViewAsync(Control host, bool visible, bool agentWindow, string profile = "")
     {
+        if (profile.Length > 0 && !Data.ProfileStore.IsId(profile))
+            throw new ArgumentException("not a profile id", nameof(profile));
         var webView = new WebView2
         {
             Dock = DockStyle.Fill,
@@ -142,8 +146,21 @@ public sealed class BrowserEnvironment
         try
         {
             _ = webView.Handle; // force HWND creation; init needs it even while the control is hidden
-            await webView.EnsureCoreWebView2Async(Core);
-            ApplyViewSettings(webView.CoreWebView2, Settings);
+            if (profile.Length == 0)
+            {
+                await webView.EnsureCoreWebView2Async(Core);
+            }
+            else
+            {
+                var options = Core.CreateCoreWebView2ControllerOptions();
+                options.ProfileName = profile;
+                await webView.EnsureCoreWebView2Async(Core, options);
+            }
+            ApplyViewSettings(webView.CoreWebView2, Settings, agentWindow);
+            // Before the first page is asked for, once per run, and bounded: see SiteWorkarounds.
+            await SiteWorkarounds.ResetServiceWorkersOnceAsync(webView.CoreWebView2);
+            // Before the first page too, so the first page already has it. Once per run, bounded.
+            await Blocking.UBlockLite.EnsureLoadedOnceAsync(webView.CoreWebView2.Profile, Settings);
             return webView;
         }
         catch
@@ -167,7 +184,7 @@ public sealed class BrowserEnvironment
     /// password saving until the tab was rebuilt, while the settings window and the agent
     /// API both said the change was applied.
     /// </summary>
-    internal static void ApplyViewSettings(CoreWebView2 core, Settings settings)
+    internal static void ApplyViewSettings(CoreWebView2 core, Settings settings, bool agentWindow)
     {
         core.Profile.PreferredTrackingPreventionLevel = settings.TrackingPrevention switch
         {
@@ -183,7 +200,17 @@ public sealed class BrowserEnvironment
             "Dark" => CoreWebView2PreferredColorScheme.Dark,
             _ => CoreWebView2PreferredColorScheme.Auto,
         };
-        core.Settings.IsPasswordAutosaveEnabled = settings.SavePasswords;
+        core.Settings.IsPasswordAutosaveEnabled = SavesPasswords(settings, agentWindow);
         core.Settings.IsGeneralAutofillEnabled = settings.FormAutofill;
     }
+
+    /// <summary>
+    /// Whether a view offers to save a password typed into it: only in the person's windows.
+    /// What an agent types into a login is not the person saying yes to keeping it, and the
+    /// engine's "Save your password?" box for an agent's hidden window would come up on its
+    /// own, beside nothing. Saved passwords still fill in everywhere, agent windows included:
+    /// this switch only governs saving (measured: a view with it off fills on load and never
+    /// asks). See "Saved passwords" in CLAUDE.md.
+    /// </summary>
+    internal static bool SavesPasswords(Settings settings, bool agentWindow) => settings.SavePasswords && !agentWindow;
 }

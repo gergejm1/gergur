@@ -9,7 +9,7 @@ using System.Text.Json;
 
 namespace Gergur.UI;
 
-public sealed class MainForm : Form
+public sealed partial class MainForm : Form
 {
     /// <summary>Raised once the last window has closed; Program ends the message loop on it.</summary>
     public static event EventHandler? LastWindowClosed;
@@ -22,23 +22,23 @@ public sealed class MainForm : Form
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private AppSession? _session;
-    private TabLifecycleManager? _lifecycle;
     // Coalesces live updates to the browser's own pages. A download reports progress many
     // times a second, and each report would otherwise post the whole list to every
     // Downloads tab.
     private readonly System.Windows.Forms.Timer _pagePushTimer = new() { Interval = 250 };
     private bool _downloadsPushPending;
     private bool _bookmarksPushPending;
+    private bool _agentsPushPending;
     private DropForm? _dropWindow;
     private NotifyIcon? _tray;
     private bool _closing;
-    private bool _lifecycleTickRunning;
-    private bool _isMinimized;
-    private bool _isLocked;
-    private DateTime? _backgroundSinceUtc;
     private bool _isPageFullScreen;
     private FormWindowState _preFullScreenState;
     private FormBorderStyle _preFullScreenBorder;
+    private Rectangle _preFullScreenBounds;
+
+    /// <summary>Whether a page has the window to itself, chrome hidden.</summary>
+    internal bool IsPageFullScreen => _isPageFullScreen;
 
     public TabManager? Tabs { get; private set; }
 
@@ -46,16 +46,78 @@ public sealed class MainForm : Form
     /// Opened by an agent through /window. Its tabs are the agent's work, so they are never
     /// saved as the person's session: see <see cref="AppSession.SessionOf"/>.
     /// </summary>
-    internal bool OpenedByAgent { get; private set; }
+    internal bool OpenedByAgent
+    {
+        get => _openedByAgent;
+        private set
+        {
+            if (_openedByAgent == value)
+                return;
+            _openedByAgent = value;
+            // Only an agent's window can be hidden again; once it is the person's, X closes it.
+            _hideButton.Visible = value;
+            _agentBanner.Visible = value;
+            _tabStrip.AgentWindow = value;
+            if (_askBar is not null && _session is not null)
+                UpdateAskBar();
+            // Whose window it is decides who answers page dialogs: see Tab.RefreshDialogMode.
+            if (Tabs is not null)
+                foreach (var tab in Tabs.AllTabs)
+                    tab.RefreshDialogMode();
+            UpdateAgentBanner();
+            SyncPriceButton();
+            LayoutToolbar();
+        }
+    }
+
+    private bool _openedByAgent;
+
+    /// <summary>The agent whose window this is, as the agents panel knows it; null for the person's windows.</summary>
+    internal string? AgentOwnerKey { get; private set; }
+
+    /// <summary>What the banner across an agent's window calls its agent.</summary>
+    internal string? AgentOwnerName { get; private set; }
+
+    /// <summary>
+    /// An agent's window the person cannot see at all: cloaked where it stands and off the
+    /// taskbar, until they show it from the agents panel. It keeps working: its page still
+    /// draws, clicks and captures. Every agent window starts this way unless asked to focus.
+    /// </summary>
+    internal bool HiddenForAgent
+    {
+        get => _hiddenForAgent;
+        private set
+        {
+            _hiddenForAgent = value;
+            // Nothing from a window the person cannot see is heard; shown, its tabs play as
+            // they were set to. See Tab.SilencedByWindow.
+            Tabs?.RefreshSound();
+        }
+    }
+
+    private bool _hiddenForAgent;
 
     /// <summary>
     /// The person has used this window, so it is theirs from now on and its tabs are their
-    /// session. Called from what only a person does: typing in the address bar, clicking
-    /// the tab strip, a keyboard shortcut, a link from another app, or dragging in a tab
-    /// from a window of their own. Without it, dragging every tab into an agent's window
-    /// emptied their own, which then saved as "no tabs" while the tabs lived on unsaved.
+    /// session. Called from what only a person does: typing in the address bar, opening a
+    /// new tab from the strip or the menu, reopening a closed tab, a bookmark, a history
+    /// entry, a link from the phone panel or drop window, a keyboard shortcut, a link from
+    /// another app, or dragging in a tab from a window of their own. Without it, dragging every tab into an agent's
+    /// window emptied their own, which then saved as "no tabs" while the tabs lived on
+    /// unsaved.
+    ///
+    /// Not clicking between its tabs: that is looking at what the agent is doing, which the
+    /// agents panel brings the window forward for. Claiming on it made the window theirs
+    /// behind their back, and X then closed it for good, agent's work and all, instead of
+    /// hiding it again.
     /// </summary>
-    internal void ClaimForPerson() => OpenedByAgent = false;
+    internal void ClaimForPerson()
+    {
+        // Theirs from now on, so never left where they cannot see it.
+        if (HiddenForAgent)
+            ShowToPerson();
+        OpenedByAgent = false;
+    }
 
     private TabStripControl _tabStrip = null!;
     private Panel _toolbar = null!;
@@ -77,8 +139,36 @@ public sealed class MainForm : Form
     private ToolStripStatusLabel _memoryLabel = null!;
     private ToolStripStatusLabel _sleepLabel = null!;
     private ToolStripStatusLabel _blockedLabel = null!;
-    private ContextMenuStrip _menu = null!;
-    private System.Windows.Forms.Timer _lifecycleTimer = null!;
+    // Made when first opened, and owned windows of this form: see OnFormClosed.
+    private MainMenuFlyout? _mainMenu;
+    private DownloadsFlyout? _downloadsPanel;
+    private HistoryFlyout? _historyPanel;
+    private NowPlayingFlyout? _mediaPanel;
+    // The note on the toolbar while a tab in any of the person's windows plays music.
+    private GlyphButton _mediaButton = null!;
+    private readonly ToolTip _mediaTip = new();
+    private readonly System.Windows.Forms.Timer _mediaTimer = new() { Interval = 1000 };
+    private string? _mediaTipText;
+    private bool _mediaShown;
+    private Tab? _mediaTab;
+    private Tab? _mediaPanelTab;   // the tab the open panel describes
+    private Tab? _mediaReading;   // the tab whose page is being asked, one ask per tab
+    // The page's last good answer, kept a few seconds so one slow read does not grey the panel.
+    private (Tab Tab, MediaState State, DateTime AtUtc)? _mediaLastGood;
+    private AgentsFlyout? _agentsPanel;
+    private PhoneFlyout? _phonePanel;
+    private GlyphButton _phoneButton = null!;
+    // "What song is this?": a microphone that listens to whatever plays in Gergur.
+    private SongFlyout? _songPanel;
+    private GlyphButton _songButton = null!;
+    private readonly ToolTip _songTip = new();
+    private GlyphButton _agentsButton = null!;
+    private GlyphButton _hideButton = null!;
+    private AgentBanner _agentBanner = null!;
+    private AskBar _askBar = null!;
+    private string? _askShown;
+    private ToolTip _hideTip = null!;
+    private AppSession? _agentsHookedTo;
     private System.Windows.Forms.Timer _statusTimer = null!;
 
     /// <summary>The first window: loads settings, brings up the shared services, restores the session.</summary>
@@ -87,10 +177,10 @@ public sealed class MainForm : Form
     {
     }
 
-    private MainForm(AppSession? session, string? startupUrl, bool isSecondaryWindow, SessionWindow? restore)
+    private MainForm(AppSession? session, string? startupUrl, bool isSecondaryWindow, SessionWindow? restore, Settings? settings = null)
     {
         _session = session;
-        _settings = session?.Settings ?? Settings.Load();
+        _settings = session?.Settings ?? settings ?? Settings.Load();
         _startupUrl = startupUrl;
         _isSecondaryWindow = isSecondaryWindow;
         _restore = restore;
@@ -106,15 +196,30 @@ public sealed class MainForm : Form
     /// takes the view away mid-sentence. A window it can have to itself is the answer,
     /// and one that does not come to the front is what makes it bearable.
     /// </summary>
-    internal static async Task<MainForm> OpenWindowAsync(AppSession session, bool focus)
+    internal static async Task<MainForm> OpenWindowAsync(AppSession session, bool focus, AgentCaller? owner = null)
     {
-        var window = new MainForm(session, null, isSecondaryWindow: true, restore: null) { OpenedByAgent = true };
+        var window = new MainForm(session, null, isSecondaryWindow: true, restore: null)
+        {
+            AgentOwnerKey = owner?.Key,
+            AgentOwnerName = owner?.Name,
+            OpenedByAgent = true,
+        };
         if (focus)
         {
             window.Show();
         }
         else
         {
+            // Hidden from the person from its first frame: cloaked before it is shown, so it
+            // never flashes up, and off the taskbar as soon as it has a button to take away.
+            // It still draws, clicks and captures: see WindowStacking.SetHidden. If the system
+            // will not cloak it, it opens as it used to, behind and on the taskbar: a window
+            // left on screen with no taskbar button would be one the person cannot find, and
+            // the quit policy would count it as hidden and close it under them.
+            bool cloaked = WindowStacking.Cloak(window.Handle, true);
+            if (!cloaked)
+                DebugLog.WriteAlways("an agent window could not be cloaked; it opens behind, on the taskbar");
+            window.HiddenForAgent = cloaked;
             // ShowWithoutActivation keeps the keyboard where it is. It does not decide the
             // stacking: a new top level window starts at the top, and whether Windows lets
             // it stay there depends on who has focus. Measured with a terminal in front it
@@ -133,6 +238,8 @@ public sealed class MainForm : Form
             IntPtr after = BehindWhat(root, rootIsTopmost, window.Handle);
             if (!SetWindowPos(window.Handle, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
                 DebugLog.WriteAlways("an agent window could not be placed behind the one in use");
+            if (cloaked && !WindowStacking.SetTaskbarButton(window.Handle, shown: false))
+                DebugLog.WriteAlways("an agent window's taskbar button could not be taken away");
         }
         await window.Ready;
         return window;
@@ -164,6 +271,22 @@ public sealed class MainForm : Form
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct FLASHWINFO
+    {
+        public uint cbSize;
+        public IntPtr hwnd;
+        public uint dwFlags;
+        public uint uCount;
+        public uint dwTimeout;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool FlashWindowEx(ref FLASHWINFO info);
+
+    private const uint FLASHW_ALL = 0x3;        // caption and taskbar button
+    private const uint FLASHW_TIMERNOFG = 0xC;  // until the window comes to the front
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
@@ -205,16 +328,38 @@ public sealed class MainForm : Form
         }
 
         _hostPanel = new Panel { Dock = DockStyle.Fill, BackColor = Theme.WindowBg };
+        // The page moves without the window too (the bookmarks bar, a page going fullscreen),
+        // and "Agent watching" stays over it.
+        _hostPanel.SizeChanged += (_, _) => FollowWatchGlow();
+        _hostPanel.LocationChanged += (_, _) => FollowWatchGlow();
 
         _tabStrip = new TabStripControl { Dock = DockStyle.Top, Height = 42, Font = new Font("Segoe UI", 9.5f) };
-        _tabStrip.TabClicked += async (_, tab) => { ClaimForPerson(); await ActivateTabAsync(tab); };
+        _tabStrip.TabClicked += async (_, tab) => { await ActivateTabAsync(tab); };   // looking, not claiming: see ClaimForPerson
         _tabStrip.TabCloseClicked += async (_, tab) => { await CloseTabAsync(tab); };
         _tabStrip.NewTabClicked += (_, _) => { ClaimForPerson(); _ = NewTabAsync(); };
+        _tabStrip.NewTabMenuRequested += (_, screen) => ShowNewTabMenu(screen);
+        _tabStrip.TabMenuRequested += (_, at) => ShowTabMenu(at.Tab, at.ScreenLocation);
+        _tabStrip.ProfileColor = ProfileColorOf;
         _tabStrip.TabReordered += (_, move) => Tabs?.MoveTab(move.From, move.To);
         _tabStrip.TabTornOff += (_, drop) => _ = DropTabAsync(drop.Tab, drop.ScreenLocation);
         _tabStrip.TabDragMoved += (_, screen) => UpdateDropIndicators(screen);
         _tabStrip.TabDragEnded += (_, _) => ClearDropIndicators();
         _tabStrip.IsOverAnotherStrip = screen => DropTargetAt(screen) is not null;
+        // The strip is the title bar now: it draws the window's buttons, and answers for
+        // dragging and double clicking the window through FrameHit.
+        //
+        // None of these claim the window for the person, because the system buttons never did
+        // and claiming is not harmless: a claimed window's tabs are saved as their session.
+        // Close an agent's window after claiming it, with no window of the person's left, and
+        // the agent's tabs would be written over theirs, the loss AppSession.SessionOf exists
+        // to prevent. Closed afterwards from a posted call, not from inside the strip's own
+        // mouse handler, which is about to be disposed with the window.
+        _tabStrip.MinimizeClicked += (_, _) => WindowState = FormWindowState.Minimized;
+        _tabStrip.MaximizeClicked += (_, _) =>
+            WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
+        //
+        // In an agent's window X hides it again rather than closing it: see SendBackToAgent.
+        _tabStrip.CloseWindowClicked += (_, _) => BeginInvoke(new Action(CloseOrSendBack));
 
         _toolbar = new Panel { Dock = DockStyle.Top, Height = 46, BackColor = Theme.ToolbarBg };
         _backButton = MakeToolButton(Glyphs.Back, 8);
@@ -233,7 +378,22 @@ public sealed class MainForm : Form
         _addressBar.Width = _toolbar.Width; // corrected after toolbar is sized
         _addressPill = new AddressPill(_addressBar);
         _addressBar.SuggestionProvider = () => _session?.History.GetSuggestions() ?? Array.Empty<string>();
-        _addressBar.NavigationRequested += async (_, url) => { ClaimForPerson(); await NavigateActiveAsync(url); };
+        _addressBar.NavigationRequested += async (_, url) =>
+        {
+            ClaimForPerson();
+            if (Tabs?.ActiveTab is { AgentName: not null } taken)
+            {
+                taken.AgentName = null;   // the person went somewhere in it: theirs now
+                _tabStrip.Invalidate();
+            }
+            // A bare name typed ("mixamo.com"): if it does not exist, www. of it is tried. The
+            // bar's text is still what was typed here: it raises this from its Enter key, before
+            // anything sets its text again.
+            string typed = _addressBar.Text.Trim();
+            if (url == "https://" + typed || url == "http://" + typed)
+                Tabs?.ActiveTab?.ArmWwwRetry(url);
+            await NavigateActiveAsync(url);
+        };
         _addressBar.Escaped += (_, _) =>
         {
             ShowAddress(Tabs?.ActiveTab);
@@ -241,18 +401,67 @@ public sealed class MainForm : Form
         };
 
         _downloadsButton = MakeToolButton(Glyphs.Download, 0);
+        // Nearest the address bar, and only while something plays: see UpdateMediaButton.
+        _mediaButton = MakeToolButton(MediaGlyphs.Note, 0);
+        _mediaButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        _mediaButton.AccessibleName = "Now playing";
+        _mediaButton.Visible = false;
+        _mediaButton.Click += (_, _) => ToggleMediaPanel();
         _bookmarkButton = MakeToolButton(Glyphs.StarOutline, 0);
         _menuButton = MakeToolButton(Glyphs.Menu, 0);
+        _profileButton = MakeProfileButton();
+        _priceButton = MakePriceButton();
+        // Beside the menu: who is driving the browser, there whenever agents may be.
+        _agentsButton = MakeToolButton(AgentGlyphs.Robot, 0);
+        _agentsButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        _agentsButton.AccessibleName = "Agents";
+        _agentsButton.Visible = _settings.AgentServerEnabled;
+        _agentsButton.Click += (_, _) => ToggleAgentsPanel();
+        // In an agent's window only, nearest the address bar: back behind the person's
+        // windows, the agent still working in it. Shown from OpenedByAgent.
+        _hideButton = MakeToolButton(AgentGlyphs.SendBack, 0);
+        _hideButton.Strike = AgentGlyphs.SendBackNeedsStrike;
+        _hideButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        _hideButton.AccessibleName = "Hide this agent window";
+        _hideButton.Visible = false;
+        _hideButton.Click += (_, _) => SendBackToAgent();
+        // Across an agent's window, so it is never taken for one of the person's.
+        _agentBanner = new AgentBanner { Dock = DockStyle.Top, Visible = false };
+        _agentBanner.HideClicked += (_, _) => SendBackToAgent();
+        // Across the person's windows while an agent waits on them. Never in an agent's.
+        _askBar = new AskBar { Dock = DockStyle.Top, Visible = false };
+        _askBar.Answered += (id, done, text) =>
+        {
+            _session?.Asks.Answer(id, done, text, DateTime.UtcNow);
+            UpdateAskBar();
+        };
+        _askBar.ShowAgentRequested += key => _ = ShowAgentTabAsync(LatestTabOf(key) ?? "");
+        _hideTip = new ToolTip();
+        _hideTip.SetToolTip(_hideButton, "Hide this agent window. The agent keeps working in it.");
+        // The phone drop, a click away: and a file dragged onto it goes to the phone.
+        _phoneButton = MakeToolButton(PhoneGlyphs.Phone, 0);
+        _phoneButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        _phoneButton.AccessibleName = "Phone drop";
+        _phoneButton.Click += (_, _) => TogglePhonePanel();
+        _phoneButton.AllowDrop = true;
+        _phoneButton.DragEnter += OnPhoneButtonDragEnter;
+        _phoneButton.DragDrop += (_, e) => _phonePanel?.OnDragDrop(_phoneButton, e);
+        _phoneButton.DragLeave += (_, _) => _phonePanel?.SetDragging(false);
+        _songButton = MakeToolButton(SongGlyphs.Listen, 0);
+        _songButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        _songButton.AccessibleName = "What song is this?";
+        _songTip.SetToolTip(_songButton, "What song is this? Listens to whatever is playing in Gergur.");
+        _songButton.Click += (_, _) => ToggleSongPanel();
         _downloadsButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         _bookmarkButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         _menuButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        _downloadsButton.Click += (_, _) => OpenDownloads();
+        _downloadsButton.Click += (_, _) => ToggleDownloadsPanel();
         _bookmarkButton.Click += (_, _) => ToggleBookmark();
-        _menuButton.Click += (_, _) => ShowMainMenu();
+        _menuButton.Click += (_, _) => ToggleMainMenu();
 
         _toolbar.Controls.AddRange(
             [_backButton, _forwardButton, _reloadButton, _addressPill,
-             _downloadsButton, _bookmarkButton, _menuButton]);
+             _hideButton, _mediaButton, _downloadsButton, _bookmarkButton, _priceButton, _songButton, _phoneButton, _agentsButton, _profileButton, _menuButton]);
         _toolbar.Resize += (_, _) => LayoutToolbar();
         // The hairline between the chrome and the page, drawn here when the bookmarks bar is
         // hidden, since then the toolbar is the chrome's bottom edge.
@@ -260,7 +469,7 @@ public sealed class MainForm : Form
         {
             if (_bookmarksBar is { Visible: true })
                 return;
-            using var edge = new Pen(Theme.TabStripBg);
+            using var edge = new Pen(_tabStrip.Tint?.Strip ?? Theme.TabStripBg);
             e.Graphics.DrawLine(edge, 0, _toolbar.Height - 1, _toolbar.Width, _toolbar.Height - 1);
         };
 
@@ -268,7 +477,8 @@ public sealed class MainForm : Form
         _bookmarksBar.OpenRequested += (_, open) => _ = OpenBookmarkAsync(open.Url, open.NewTab);
         _bookmarksBar.RemoveRequested += (_, url) =>
         {
-            try { _session?.Bookmarks.Remove(url); }
+            // The bar shows the bookmarks of the profile it was last filled from.
+            try { _session?.Bookmarks.For(_barProfile).Remove(url); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 // A menu click has nothing above it to catch this.
@@ -318,23 +528,16 @@ public sealed class MainForm : Form
         Controls.Add(_hostPanel);
         Controls.Add(_statusStrip);
         Controls.Add(_findBar);
+        Controls.Add(_agentBanner);   // docked under the bookmarks bar, just above the page
+        Controls.Add(_askBar);        // the same place, in the person's windows
         Controls.Add(_bookmarksBar);
         Controls.Add(_toolbar);
         Controls.Add(_tabStrip);
 
-        BuildMenu();
         LayoutToolbar();
 
-        _lifecycleTimer = new System.Windows.Forms.Timer { Interval = 30_000 };
-        _lifecycleTimer.Tick += async (_, _) =>
-        {
-            // Minimized/locked long enough: force-sleep everything, active tab included.
-            bool sleepAll = _backgroundSinceUtc is { } since
-                && DateTime.UtcNow - since >= TimeSpan.FromMinutes(Math.Max(1, _settings.SleepAllWhenBackgroundedMinutes));
-            await RunLifecycleTickAsync(forceSuspend: sleepAll);
-        };
         _statusTimer = new System.Windows.Forms.Timer { Interval = 5_000 };
-        _statusTimer.Tick += (_, _) => UpdateStatus();
+        _statusTimer.Tick += (_, _) => { UpdateStatus(); UpdateAgentsButton(); UpdatePhoneButton(); };
     }
 
     private GlyphButton MakeToolButton(string glyph, int x)
@@ -348,6 +551,8 @@ public sealed class MainForm : Form
             return;
         }
         UpdateDownloadsButton();
+        if (_downloadsPanel is { Visible: true } panel)
+            panel.Relayout();
         _downloadsPushPending = true;
         _pagePushTimer.Start();
     }
@@ -360,8 +565,7 @@ public sealed class MainForm : Form
             return;
         }
         UpdateChrome();   // the star
-        if (_session is not null)
-            _bookmarksBar.SetBookmarks(_session.Bookmarks.Items);
+        SyncBookmarksBar(force: true);
         _bookmarksPushPending = true;
         _pagePushTimer.Start();
     }
@@ -375,8 +579,8 @@ public sealed class MainForm : Form
         _pagePushTimer.Stop();
         if (_session is null || Tabs is null)
             return;
-        bool downloadsDue = _downloadsPushPending, bookmarksDue = _bookmarksPushPending;
-        _downloadsPushPending = _bookmarksPushPending = false;
+        bool downloadsDue = _downloadsPushPending, bookmarksDue = _bookmarksPushPending, agentsDue = _agentsPushPending;
+        _downloadsPushPending = _bookmarksPushPending = _agentsPushPending = false;
         string? downloads = null;
         foreach (var tab in Tabs.Tabs)
         {
@@ -393,6 +597,9 @@ public sealed class MainForm : Form
                     break;
                 case InternalPages.Page.Bookmarks or InternalPages.Page.Home when bookmarksDue:
                     tab.PostToPage("""{"event":"bookmarks"}""", tab.ShownPage!.Value);
+                    break;
+                case InternalPages.Page.Agents when agentsDue:
+                    tab.PostToPage("""{"event":"agents"}""", InternalPages.Page.Agents);
                     break;
             }
         }
@@ -434,11 +641,180 @@ public sealed class MainForm : Form
             return null;
         return new InternalPages.Services(
             _session.History,
-            _session.Bookmarks,
+            // The bookmarks of the profile the page's tab is in, and a tab opened from it in
+            // that profile too: a profile's bookmarks are its own.
+            _session.Bookmarks.For(tab.Profile),
             _session.Downloads,
             // A plain click replaces the page in its own tab; Ctrl or middle click opens a
             // tab behind it, as a link does anywhere else.
-            (url, newTab) => _ = newTab ? (Task)manager.CreateTabAsync(url, activate: false) : tab.NavigateAsync(url));
+            (url, newTab) => _ = newTab ? (Task)manager.CreateTabAsync(url, activate: false, profile: tab.Profile) : tab.NavigateAsync(url),
+            new SettingsHost(this, _session),
+            new AgentsHost(this, _session, tab));
+    }
+
+    /// <summary>
+    /// What the agents page acts through. Like the settings page's host, everything that
+    /// shows or hides a window is done after the request has been answered.
+    /// </summary>
+    /// <param name="page">The tab the agents page is in, which pictures are posted back to.</param>
+    private sealed class AgentsHost(MainForm window, AppSession session, Tab page) : IAgentsHost
+    {
+        public IReadOnlyList<AgentSnapshot> Agents => session.Agents.Snapshot();
+        public AgentTabInfo? Tab(string id) => window.AgentTab(id);
+        public string ApiLine => window.AgentApiLine();
+
+        public void Show(string tabId) => Later(async () =>
+        {
+            await window.ShowAgentTabAsync(tabId);
+            NoteAgentWindowsChanged(session);
+        });
+
+        public void Hide(string tabId) => Later(() =>
+        {
+            if (FindTab(session, tabId) is { Window: { OpenedByAgent: true, HiddenForAgent: false } owner })
+                owner.SendBackToAgent();
+            NoteAgentWindowsChanged(session);
+            return Task.CompletedTask;
+        });
+
+        public void DevTools(string tabId) => Later(() =>
+        {
+            FindTab(session, tabId)?.Tab.OpenDevTools();
+            return Task.CompletedTask;
+        });
+
+        public void Snapshot(string tabId) => Later(async () =>
+        {
+            // One picture of a tab at a time, however many pages ask: a capture that ran out
+            // of time is abandoned rather than cancelled, and asking again on top of it would
+            // pile them up on the UI thread. The page that asked hears nothing and asks later.
+            if (!CapturesUnderWay.Add(tabId))
+                return;
+            byte[]? jpeg;
+            try
+            {
+                jpeg = FindTab(session, tabId) is { } found
+                    ? await found.Tab.CaptureThumbnailAsync(AgentsPage.SnapshotWidth, TimeSpan.FromSeconds(5))
+                    : null;
+            }
+            finally
+            {
+                CapturesUnderWay.Remove(tabId);
+            }
+            page.PostToPage(AgentsPage.SnapshotPush(tabId, jpeg), InternalPages.Page.Agents);
+        });
+
+        /// <summary>Tabs being photographed for an agents page now. UI thread only.</summary>
+        private static readonly HashSet<string> CapturesUnderWay = new(StringComparer.Ordinal);
+
+        private void Later(Func<Task> action)
+        {
+            if (window.IsDisposed || !window.IsHandleCreated)
+                return;
+            window.BeginInvoke(async () =>
+            {
+                try { await action(); }
+                catch (Exception ex)
+                {
+                    // Behind an async void: anything let out here would take the browser down.
+                    DebugLog.WriteAlways($"an agents page request failed: {ex.Message}");
+                }
+            });
+        }
+    }
+
+    /// <summary>A tab by id in any window, with the window it is in.</summary>
+    private static (MainForm Window, Tab Tab)? FindTab(AppSession session, string id)
+    {
+        foreach (var window in session.Windows)
+        {
+            if (window.Tabs?.Tabs.FirstOrDefault(t => t.Id == id) is { } tab)
+                return (window, tab);
+        }
+        return null;
+    }
+
+    /// <summary>A window was shown or hidden: every open agents page, in every window, reads the list again.</summary>
+    private static void NoteAgentWindowsChanged(AppSession session)
+    {
+        foreach (var window in session.Windows)
+        {
+            if (window.IsDisposed || window._closing)
+                continue;
+            window._agentsPushPending = true;
+            window._pagePushTimer.Start();
+        }
+    }
+
+    /// <summary>
+    /// What the settings page acts through. Anything that puts up a window (the phone
+    /// drop's question, the pairing link) or closes this one (a restart) is done after the
+    /// page's request has been answered: from inside the engine's message handler, showing
+    /// a window is the kind of re-entry it throws on.
+    /// </summary>
+    private sealed class SettingsHost(MainForm window, AppSession session) : ISettingsHost
+    {
+        public Settings Settings => session.Settings;
+        public Settings StartedWith => session.StartedWith;
+        public bool PhoneRunning => session.PhoneBridge?.IsRunning == true;
+        public IReadOnlyList<string> VpnProfiles => VpnTunnel.ListProfiles().Select(p => p.Name).ToArray();
+
+        public string? Commit()
+        {
+            string? problem = null;
+            try
+            {
+                if (!session.Settings.Save())
+                    problem = "It was not saved: Gergur could not read its settings file when it started, so it is leaving that file alone. The change lasts until Gergur closes.";
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                DebugLog.WriteAlways($"settings not saved: {ex.Message}");
+                problem = "It was not saved: the settings file could not be written (something may have it open, or the disk may be full). It is in force now, and the next save that succeeds writes it out.";
+            }
+            ApplyLiveSettings(session);
+            window.PushSettingsChanged();
+            return problem;
+        }
+
+        public void TogglePhone() => Later(() =>
+        {
+            window.TogglePhoneBridge();
+            window.PushSettingsChanged();
+        });
+
+        public void ShowPairing() => Later(window.ShowPairingLink);
+
+        public void Restart() => Later(window.RestartForNewEngineFlags);
+
+        public GoogleAccountStore GoogleAccounts => session.GoogleAccounts;
+
+        public ProfileStore Profiles => session.Profiles;
+
+        public int TabsIn(string profileId) => TabsInProfile(session, profileId);
+
+        public void CloseTabsIn(string profileId) => Later(() => _ = CloseTabsInProfileAsync(session, profileId));
+
+        public void Refresh() => window.PushSettingsChanged();
+
+        private void Later(Action action)
+        {
+            if (!window.IsDisposed && window.IsHandleCreated)
+                window.BeginInvoke(action);
+        }
+    }
+
+    /// <summary>Tells every open settings page, in every window, to read the settings again.</summary>
+    internal void PushSettingsChanged()
+    {
+        foreach (var window in _session?.Windows ?? [])
+        {
+            foreach (var tab in window.Tabs?.Tabs ?? [])
+            {
+                if (tab.State != TabState.Suspended && tab.ShownPage == InternalPages.Page.Settings)
+                    tab.PostToPage("""{"event":"settings"}""", InternalPages.Page.Settings);
+            }
+        }
     }
 
     /// <summary>The running count the button is currently painted for.</summary>
@@ -480,14 +856,754 @@ public sealed class MainForm : Form
         LayoutToolbar();
     }
 
+    // ------------------------------------------------------------------ the frame
+
+    /// <summary>
+    /// Whether the system title bar has been taken away, which is every window with the
+    /// ordinary frame. A page going fullscreen swaps the frame for none at all, and then
+    /// there is nothing here to adjust.
+    /// </summary>
+    private bool HasCustomTitleBar => FormBorderStyle == FormBorderStyle.Sizable;
+
+    // Whether the window was maximised or minimised at its last position change: see
+    // WindowFrame.IsComingBack.
+    private bool _wasMaximizedOrMinimized;
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WindowFrame.WM_NCCALCSIZE && m.WParam != IntPtr.Zero && HasCustomTitleBar)
+        {
+            // lParam points at the window rectangle the system proposes and gets the client
+            // area back, and the second int of it is the top edge. The system works out all
+            // four sides, title bar included. The top it works out is thrown away and the
+            // client area runs from the edge instead, so the tab strip is the first thing in
+            // the window and takes the title bar's place.
+            int proposedTop = System.Runtime.InteropServices.Marshal.ReadInt32(m.LParam, 4);
+            base.WndProc(ref m);
+            System.Runtime.InteropServices.Marshal.WriteInt32(m.LParam, 4,
+                WindowFrame.ClientTop(proposedTop, WindowFrame.IsZoomed(Handle), WindowFrame.FrameThickness(DeviceDpi)));
+            return;
+        }
+        if (m.Msg == WindowFrame.WM_NCHITTEST && HasCustomTitleBar)
+        {
+            base.WndProc(ref m);
+            m.Result = (IntPtr)FrameHit((int)m.Result, PointToClient(WindowFrame.PointFrom(m.LParam)));
+            return;
+        }
+        if (m.Msg == WindowFrame.WM_WINDOWPOSCHANGED)
+        {
+            // Whatever the border style: the system's own restore is right, and the form's
+            // arithmetic after it is not once the title bar has gone. See IsComingBack.
+            bool zoomed = WindowFrame.IsZoomed(Handle), iconic = WindowFrame.IsIconic(Handle);
+            bool comingBack = WindowFrame.IsComingBack(_wasMaximizedOrMinimized, zoomed, iconic);
+            var placed = comingBack ? WindowFrame.WindowRect(Handle) : Rectangle.Empty;
+            _wasMaximizedOrMinimized = zoomed || iconic;
+            base.WndProc(ref m);
+            if (comingBack && WindowState == FormWindowState.Normal && Bounds != placed)
+                Bounds = placed;
+            return;
+        }
+        // Alt+F4 and the taskbar's Close, in an agent's window: hidden, as X does. The low four
+        // bits of the command are the system's own. A quit or an agent's own close is WM_CLOSE.
+        if (_openedByAgent && WindowStacking.IsSystemClose(m.Msg, m.WParam))
+        {
+            SendBackToAgent();
+            return;
+        }
+        base.WndProc(ref m);
+    }
+
+    /// <summary>
+    /// What a point in this window answers to a hit test, given what the system said.
+    ///
+    /// The top few pixels grab the window's edge for resizing, and bare strip grabs the
+    /// window itself: the two things the system title bar used to answer for. The strip
+    /// asks this too, because a child's own answer of "client" would stop the window ever
+    /// being asked.
+    /// </summary>
+    internal int FrameHit(int defaultHit, Point client)
+    {
+        if (!HasCustomTitleBar)
+            return defaultHit;
+
+        int edge = WindowFrame.TopEdgeHit(defaultHit, client, ClientSize.Width,
+            border: Scaled(5), corner: Scaled(16), canResize: WindowState != FormWindowState.Maximized);
+        if (edge != defaultHit)
+            return edge;
+
+        if (defaultHit == WindowFrame.HTCLIENT && _tabStrip.Visible && _tabStrip.Bounds.Contains(client)
+            && _tabStrip.IsCaptionArea(new Point(client.X - _tabStrip.Left, client.Y - _tabStrip.Top)))
+            return WindowFrame.HTCAPTION;
+        return defaultHit;
+    }
+
+    protected override void OnSizeChanged(EventArgs e)
+    {
+        base.OnSizeChanged(e);
+        // Null while the window is still being built, which resizes it before the strip exists.
+        if (_tabStrip is not null)
+            _tabStrip.WindowMaximized = WindowState == FormWindowState.Maximized;
+        FollowWatchGlow();
+    }
+
+    protected override void OnLocationChanged(EventArgs e)
+    {
+        base.OnLocationChanged(e);
+        FollowWatchGlow();
+    }
+
+    /// <summary>"Agent watching" over the page, while an agent reads or acts on a tab of this window; see <see cref="AgentWatchGlow"/>.</summary>
+    private AgentWatchGlow? _watchGlow;
+
+    /// <summary>
+    /// An agent read or acted on <paramref name="tab"/>, one of this window's: shows "Agent
+    /// watching" over the page, in the person's windows only. Any thread; nothing waits on it.
+    /// </summary>
+    internal void AgentLookedIn(Tab tab, string agent)
+    {
+        if (IsDisposed || !IsHandleCreated)
+            return;
+        try
+        {
+            BeginInvoke(() => ShowWatchGlow(tab, agent, DateTime.UtcNow));
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+        {
+            // Closing: nobody left to tell.
+        }
+    }
+
+    /// <summary>Whether this window shows "Agent watching": the person's, and on screen with a page to show it over.</summary>
+    internal static bool ShowsWatchGlow(bool openedByAgent, bool hiddenForAgent, bool visible, bool minimized)
+        => !openedByAgent && !hiddenForAgent && visible && !minimized;
+
+    private void ShowWatchGlow(Tab tab, string agent, DateTime nowUtc)
+    {
+        if (IsDisposed || !ShowsWatchGlow(OpenedByAgent, HiddenForAgent, Visible, WindowState == FormWindowState.Minimized))
+            return;
+        var page = _hostPanel.RectangleToScreen(_hostPanel.ClientRectangle);
+        if (page.Width < 40 || page.Height < 40)
+            return;
+        _watchGlow ??= new AgentWatchGlow();
+        _watchGlow.ShowOver(this, page, AgentWatchGlow.Label(agent, Tabs?.ActiveTab == tab), nowUtc);
+    }
+
+    private void FollowWatchGlow()
+    {
+        if (_watchGlow is null || _hostPanel is null)
+            return;
+        bool shown = ShowsWatchGlow(OpenedByAgent, HiddenForAgent, Visible, WindowState == FormWindowState.Minimized);
+        _watchGlow.Follow(_hostPanel.RectangleToScreen(_hostPanel.ClientRectangle), shown);
+    }
+
     /// <summary>Scales a design-time pixel count to this window's dpi.</summary>
     private int Scaled(int atNinetySix) => (int)Math.Round(atNinetySix * DeviceDpi / 96.0);
+
+    /// <summary>
+    /// The buttons right of the address bar, right to left, leaving out the agents button
+    /// while the agent API is off: a hidden button holding its place leaves a gap.
+    ///
+    /// Decided from the setting, never from Control.Visible. That reads false for every
+    /// control until its window is first shown, and the toolbar is laid out while the window
+    /// is still being built: filtering on it left no buttons at all, and the first window
+    /// threw at startup (IndexOutOfRange in this method) before it ever appeared.
+    /// </summary>
+    internal GlyphButton[] ToolbarButtons
+    {
+        get
+        {
+            // The price check's tag only while it is on, in the person's windows.
+            GlyphButton[] price = PriceButtonShown(_settings.PriceCheck, _openedByAgent) ? [_priceButton] : [];
+            GlyphButton[] always = _settings.AgentServerEnabled
+                ? [_menuButton, _profileButton, _agentsButton, _phoneButton, _songButton, .. price, _bookmarkButton, _downloadsButton]
+                : [_menuButton, _profileButton, _phoneButton, _songButton, .. price, _bookmarkButton, _downloadsButton];
+            // The now-playing note while something plays, then nearest the address bar the
+            // hide button, in an agent's window only (which never shows the note).
+            GlyphButton[] shown = _mediaShown ? [.. always, _mediaButton] : always;
+            return _openedByAgent ? [.. shown, _hideButton] : shown;
+        }
+    }
+
+    /// <summary>A window built on the given settings rather than the real file, for tests. Never shown, never given a session.</summary>
+    internal static MainForm ForLayoutTest(Settings settings, bool agentsWindow = false)
+        => new(session: null, startupUrl: null, isSecondaryWindow: false, restore: null, settings) { OpenedByAgent = agentsWindow };
+
+    /// <summary>Test hook: what X in the window's corner does now.</summary>
+    internal bool CloseHides => _openedByAgent;
+
+    /// <summary>Test hooks: the tab strip and the band across an agent's window.</summary>
+    internal TabStripControl TabStripForTest => _tabStrip;
+    internal AgentBanner AgentBannerForTest => _agentBanner;
+    internal AskBar AskBarForTest => _askBar;
+
+    /// <summary>X in the window's corner: closes a window of the person's, hides an agent's.</summary>
+    private void CloseOrSendBack()
+    {
+        if (_openedByAgent)
+            SendBackToAgent();
+        else
+            Close();
+    }
+
+    /// <summary>
+    /// Hides an agent's window again: back behind the person's own windows, as it was
+    /// opened, with the one of theirs they used last in front. What X, Alt+F4, the taskbar's
+    /// Close and the hide button do in a window an agent opened.
+    ///
+    /// Closing it would end the agent's work under it: every tab it had open, mid task, with
+    /// nothing to tell it why. The person brought it forward to look, from the agents panel,
+    /// and X is the reflex for "done looking". Behind rather than minimised, because behind
+    /// is how the agent had it and what its screenshots are taken from; a minimised page
+    /// counts as hidden to the engine and stops drawing.
+    ///
+    /// An agent closing its own window, Gergur quitting, and the person closing its tabs all
+    /// still close it: those come through Close or WM_CLOSE, not through here.
+    /// </summary>
+    internal void SendBackToAgent()
+    {
+        if (_closing || IsDisposed || !IsHandleCreated)
+            return;
+        _mainMenu?.Dismiss();
+        _downloadsPanel?.Dismiss();
+        _historyPanel?.Dismiss();
+        _mediaPanel?.Dismiss();
+        _agentsPanel?.Dismiss();
+        _phonePanel?.Dismiss();
+        _songPanel?.Dismiss();
+        _pricePanel?.Dismiss();
+        // One of theirs comes forward. A minimised one only when every one of theirs is
+        // minimised, and then restored: a hidden window left as the active one would take
+        // their typing where nobody can see it, which is worse than a window coming back.
+        MainForm? theirs = _session is { } session
+            ? WindowToBringForward(session.Windows, session.LastPersonsWindow, this,
+                w => w is { OpenedByAgent: false, IsDisposed: false, Visible: true },
+                w => w.WindowState == FormWindowState.Minimized)
+            : null;
+        if (theirs is { WindowState: FormWindowState.Minimized })
+            theirs.WindowState = FormWindowState.Normal;
+        if (!WindowStacking.SendBack(Handle, theirs))
+            DebugLog.WriteAlways("an agent window could not be sent back");
+        // Hidden only if it was cloaked: see OpenWindowAsync for why a window the system
+        // would not cloak keeps its taskbar button and does not count as hidden.
+        bool cloaked = WindowStacking.Cloak(Handle, true);
+        if (!cloaked)
+            DebugLog.WriteAlways("an agent window could not be hidden; it is left behind, on the taskbar");
+        else if (!WindowStacking.SetTaskbarButton(Handle, shown: false))
+            DebugLog.WriteAlways("an agent window's taskbar button could not be taken away");
+        HiddenForAgent = cloaked;
+    }
+
+    /// <summary>
+    /// Which of the person's windows comes forward when an agent's is hidden: the one they
+    /// used last, or failing that any of theirs, preferring one that is not minimised; a
+    /// minimised one only when that is all there is. Null when they have none.
+    /// </summary>
+    internal static T? WindowToBringForward<T>(IReadOnlyList<T> windows, T? lastPersons, T leaving,
+        Func<T, bool> isTheirs, Func<T, bool> isMinimised) where T : class
+        => AppSession.WindowToReturnTo(windows, lastPersons, leaving, w => isTheirs(w) && !isMinimised(w))
+            ?? AppSession.WindowToReturnTo(windows, lastPersons, leaving, isTheirs);
+
+    /// <summary>
+    /// Shows an agent's hidden window to the person, in front, restored if minimised: what
+    /// the agents panel and page do when asked to show one of its tabs. A window that is not
+    /// hidden is just brought forward.
+    /// </summary>
+    internal void ShowToPerson()
+    {
+        if (_closing || IsDisposed || !IsHandleCreated)
+            return;
+        if (HiddenForAgent)
+        {
+            if (!WindowStacking.SetHidden(Handle, false))
+                DebugLog.WriteAlways("an agent window could not be shown");
+            HiddenForAgent = false;
+        }
+        if (WindowState == FormWindowState.Minimized)
+            WindowState = FormWindowState.Normal;
+        Activate();
+    }
+
+    /// <summary>Badges a tab as an agent's on the tab strip: one it opened, in any window.</summary>
+    internal void MarkOpenedByAgent(Tab tab, string agentName)
+    {
+        tab.AgentName = agentName;
+        _tabStrip.Invalidate();
+    }
+
+    /// <summary>The banner across an agent's window: whose it is and what it says it is doing.</summary>
+    private void UpdateAgentBanner()
+    {
+        if (!_openedByAgent)
+            return;
+        string? task = AgentOwnerKey is { } key ? _session?.Agents.TaskOf(key) : null;
+        _agentBanner.SetAgent(AgentOwnerName ?? "An agent", task);
+    }
+
+    // ------------------------------------------------------------------ now playing
+
+    /// <summary>How long the panel waits on a page for what it plays, or for a button.</summary>
+    private static readonly TimeSpan MediaBudget = TimeSpan.FromSeconds(1.5);
+
+    /// <summary>How often, and how far apart, a next or previous the page cannot take yet is asked again.</summary>
+    internal const int MediaRetries = 4;
+    internal static readonly TimeSpan MediaRetryGap = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>
+    /// The tabs the now-playing control may drive: every tab in each of the person's windows,
+    /// those tucked away included, none in an agent's.
+    /// </summary>
+    private static IEnumerable<Tab> PersonTabs(AppSession session)
+        => session.Windows.ToArray()
+            .Where(w => !w.OpenedByAgent && !w.IsDisposed && w.Tabs is not null)
+            .SelectMany(w => w.Tabs!.AllTabs.ToArray());
+
+    /// <summary>
+    /// Once a second: whether something plays in any of the person's windows, which tab, and
+    /// whether it is heard. Shows the note on the toolbar while there is one, lit while it is
+    /// heard, and keeps an open panel up to date. Never in an agent's window.
+    /// </summary>
+    private void UpdateMediaButton()
+    {
+        if (_session is not { } session || _closing || IsDisposed || _openedByAgent)
+        {
+            _mediaTab = null;
+            SetMediaShown(false);
+            return;
+        }
+        // The song recognizer listens whether or not this window is seen: music plays on with
+        // every window minimised. Each window ticks it; it acts at most every 2.5 s.
+        _ = session.Songs.Tick(PersonTabs(session), DateTime.UtcNow);
+        // Nothing to show in a window nobody can see; it catches up when it is shown.
+        if (!Visible || WindowState == FormWindowState.Minimized)
+            return;
+        var tab = session.Media.Current(PersonTabs(session), DateTime.UtcNow);
+        _mediaTab = tab;
+        SetMediaShown(tab is not null);
+        if (tab is null)
+        {
+            _mediaPanel?.Dismiss();
+            return;
+        }
+        bool heard = tab.IsPlayingAudio;
+        _mediaButton.GlyphColor = heard ? Theme.Accent : Theme.Text;
+        // The song's own name while the panel has it for this tab; the tab's title otherwise,
+        // since a closed panel's last view is of whatever played when it was last open.
+        string name = _mediaPanel is { Visible: true, View: { } shown } && ReferenceEquals(_mediaPanelTab, tab) ? shown.Title : MediaControl.Clean(tab.Title);
+        string tip = (heard ? "Now playing: " : "Paused: ") + name;
+        if (tip != _mediaTipText)
+        {
+            _mediaTipText = tip;
+            _mediaTip.SetToolTip(_mediaButton, tip);
+            _mediaButton.AccessibleName = tip;
+        }
+        if (_mediaPanel is { Visible: true })
+            _ = RefreshMediaPanelAsync(tab);
+    }
+
+    internal void SetMediaShown(bool shown)
+    {
+        if (shown == _mediaShown)
+            return;
+        _mediaShown = shown;
+        _mediaButton.Visible = shown;
+        LayoutToolbar();
+    }
+
+    /// <summary>Opens the now-playing panel from its button, or closes it.</summary>
+    private void ToggleMediaPanel()
+    {
+        if (_session is null || _mediaTab is not { } tab)
+            return;
+        _mainMenu?.Dismiss();
+        _downloadsPanel?.Dismiss();
+        _historyPanel?.Dismiss();
+        _agentsPanel?.Dismiss();
+        _phonePanel?.Dismiss();
+        _songPanel?.Dismiss();
+        _pricePanel?.Dismiss();
+        _mediaPanel ??= new NowPlayingFlyout(action => _ = RunMediaAsync(action), () => _ = GoToMediaTabAsync(), () => _ = HideMediaTabAsync(), () => _ = CloseMediaTabAsync(),
+            level => _ = SetMediaVolumeAsync(level), ToggleMediaMute);
+        if (_mediaPanel.Visible)
+        {
+            _mediaPanel.Dismiss();
+            return;
+        }
+        if (_mediaPanel.JustDismissed)
+            return;
+        _mediaPanelTab = tab;
+        // Up at once with what the tab itself says; the page's own answer follows.
+        _mediaPanel.ShowFromButton(this, _mediaButton, NowPlayingView.Of(null, tab.Title, tab.Url, tab.IsPlayingAudio, tab.TuckedAway, tab.IsMuted));
+        _ = RefreshMediaPanelAsync(tab);
+    }
+
+    /// <summary>Asks the page what it plays and puts that in the open panel. One ask at a time.</summary>
+    private async Task RefreshMediaPanelAsync(Tab tab)
+    {
+        if (ReferenceEquals(_mediaReading, tab))
+            return;
+        _mediaReading = tab;
+        try
+        {
+            var found = await tab.ReadMediaAsync(MediaBudget);
+            // Closed, or moved on to another tab, while this one was asked.
+            if (_mediaPanel is not { Visible: true } panel || IsDisposed || !ReferenceEquals(_mediaTab, tab))
+                return;
+            var now = DateTime.UtcNow;
+            var state = KeptState(found?.State, tab, _mediaLastGood, now);
+            if (found is { } good)
+                _mediaLastGood = (tab, good.State, now);
+            _mediaPanelTab = tab;
+            panel.SetView(NowPlayingView.Of(state, tab.Title, tab.Url, tab.IsPlayingAudio, tab.TuckedAway, tab.IsMuted));
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write($"what a tab plays could not be read: {ex.Message}");
+        }
+        finally
+        {
+            if (ReferenceEquals(_mediaReading, tab))
+                _mediaReading = null;
+        }
+    }
+
+    /// <summary>How long a page's last good answer stands in for one that did not come.</summary>
+    internal static readonly TimeSpan MediaAnswerKept = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// What the panel goes by: the page's answer, or when none came in time (a busy page, a
+    /// read cut short) its last good answer for the same tab, for <see cref="MediaAnswerKept"/>;
+    /// without that the buttons went grey for a second whenever a read was slow, and a click
+    /// in that second was lost. Whether it is playing is still the engine's, live.
+    /// </summary>
+    internal static MediaState? KeptState(MediaState? answer, object tab, (object Tab, MediaState State, DateTime AtUtc)? lastGood, DateTime now)
+        => answer ?? (lastGood is { } last && ReferenceEquals(last.Tab, tab) && now - last.AtUtc <= MediaAnswerKept
+            ? last.State with { Playing = false, Paused = false }
+            : null);
+
+    /// <summary>Presses one of the site's buttons for the tab now playing.</summary>
+    private async Task RunMediaAsync(MediaAction action)
+    {
+        if (_mediaTab is not { } tab)
+            return;
+        try
+        {
+            string done = await tab.RunMediaAsync(action, MediaBudget);
+            // Next or previous pressed in the first moment of a song: YouTube has neither its
+            // handler nor its Next button then (measured: hidden, no link, the film at 0 s),
+            // and both are back within about a second. Asked again rather than lost, so two
+            // quick presses skip two songs.
+            for (int retry = 0; done == "none" && action is MediaAction.Next or MediaAction.Previous && retry < MediaRetries && !IsDisposed; retry++)
+            {
+                await Task.Delay(MediaRetryGap);
+                if (!ReferenceEquals(_mediaTab, tab))
+                    break;
+                done = await tab.RunMediaAsync(action, MediaBudget);
+            }
+            DebugLog.Write($"media button {action}: the page did {done}");
+            if (IsDisposed)
+                return;
+            if (done == "none")
+                ShowMessage("That page did not take the button.");
+            // The page needs a moment to change song or state before it is asked again.
+            await Task.Delay(400);
+            if (IsDisposed)
+                return;
+            UpdateMediaButton();
+            if (_mediaPanel is { Visible: true })
+                await RefreshMediaPanelAsync(tab);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.WriteAlways($"a media button could not be pressed: {ex.Message}");
+            if (!IsDisposed)
+                ShowMessage("That page did not take the button.");
+        }
+    }
+
+    private double? _volumeWanted;
+    private bool _volumeSending;
+
+    /// <summary>
+    /// Has the tab the panel describes play at a level. A slider being dragged asks far faster
+    /// than a page answers, so one goes at a time and only the latest waits. A tab that has
+    /// just taken over the control is left alone: the slider was describing another.
+    /// </summary>
+    private async Task SetMediaVolumeAsync(double level)
+    {
+        _volumeWanted = level;
+        if (_volumeSending)
+            return;
+        _volumeSending = true;
+        try
+        {
+            while (_volumeWanted is { } next && !IsDisposed)
+            {
+                _volumeWanted = null;
+                if (_mediaTab is not { } tab || !ReferenceEquals(_mediaPanelTab, tab))
+                    return;
+                if (next > 0 && tab.IsMuted)
+                    tab.IsMuted = false;
+                string done = await tab.SetMediaVolumeAsync(next, MediaBudget);
+                DebugLog.Write($"media volume: the page did {done}");
+            }
+        }
+        catch (Exception ex)
+        {
+            DebugLog.WriteAlways($"a tab's volume could not be set: {ex.Message}");
+        }
+        finally
+        {
+            _volumeSending = false;
+            _volumeWanted = null;
+        }
+    }
+
+    /// <summary>Mutes the tab the panel describes, or takes its mute off, as Ctrl+M does for the tab in front.</summary>
+    private void ToggleMediaMute()
+    {
+        if (_mediaTab is not { } tab || !ReferenceEquals(_mediaPanelTab, tab))
+            return;
+        tab.IsMuted = !tab.IsMuted;
+        if (_mediaPanel is { Visible: true, View: { } view } panel)
+            panel.SetView(view with { TabMuted = tab.IsMuted });
+    }
+
+    /// <summary>Whether this window's song panel is listening, so a second press waits for the first.</summary>
+    private bool _identifying;
+
+    /// <summary>
+    /// Opens the song panel from its button, which starts listening to whatever plays in
+    /// Gergur, or closes it. Closing it, or a click anywhere else taking it down, does not stop
+    /// a listen: it goes on, the microphone on the toolbar pulsing, and opening the panel again
+    /// shows it still listening rather than starting over. One that finishes with the panel
+    /// down leaves a dot on the microphone, and the next open shows that answer instead of
+    /// listening again; Listen again is below it.
+    /// </summary>
+    private void ToggleSongPanel()
+    {
+        if (_session is null)
+            return;
+        _songPanel ??= new SongFlyout(() => _ = ListenForSongAsync(), query =>
+        {
+            if (Tabs is { } tabs)
+                _ = tabs.CreateTabAsync(SongAnswer.YouTubeSearch(query), profile: tabs.ActiveTab?.Profile ?? "");
+        }, () =>
+        {
+            if (_session is not { } s)
+                return;
+            s.SongHistory.Clear();
+            _songPanel?.SetHistory(s.SongHistory.Songs);
+        });
+        _songPanel.SetHistory(_session.SongHistory.Songs);
+        if (_songPanel.Visible)
+        {
+            _songPanel.Dismiss();
+            return;
+        }
+        if (_songPanel.JustDismissed)
+            return;
+        _mainMenu?.Dismiss();
+        _downloadsPanel?.Dismiss();
+        _historyPanel?.Dismiss();
+        _mediaPanel?.Dismiss();
+        _agentsPanel?.Dismiss();
+        _phonePanel?.Dismiss();
+        bool answerWaiting = SongAnswerWaiting;
+        SongAnswerWaiting = false;
+        if (!_identifying && !answerWaiting)
+            _songPanel.SetAnswer(SongAnswer.Listening, "");
+        _songPanel.ShowFromButton(this, _songButton);
+        if (!answerWaiting)
+            _ = ListenForSongAsync();
+    }
+
+    /// <summary>A listen finished while its panel was down: the dot on the microphone, until the panel is opened.</summary>
+    private bool SongAnswerWaiting
+    {
+        get => _songButton.Dot is not null;
+        set
+        {
+            _songButton.Dot = value ? Theme.Accent : null;
+            _songTip.SetToolTip(_songButton, value
+                ? "What song is this? The answer is ready."
+                : "What song is this? Listens to whatever is playing in Gergur.");
+        }
+    }
+
+    private System.Windows.Forms.Timer? _songPulse;
+
+    /// <summary>The toolbar microphone pulsing for as long as a listen runs, the panel up or not; lit and still with animations off.</summary>
+    private void PulseSongButton(bool on)
+    {
+        if (!on || !SongPulse.MotionAllowed())
+        {
+            _songPulse?.Stop();
+            if (!_songButton.IsDisposed)
+                _songButton.GlyphColor = on ? Theme.Accent : Theme.Text;
+            return;
+        }
+        if (_songPulse is null)
+        {
+            _songPulse = new System.Windows.Forms.Timer { Interval = SongPulse.FrameMs };
+            _songPulse.Tick += (_, _) =>
+            {
+                if (_songButton.IsDisposed)
+                    _songPulse.Stop();
+                else if (Visible && WindowState != FormWindowState.Minimized)   // nobody to see it otherwise
+                    _songButton.GlyphColor = SongPulse.ButtonColor(Environment.TickCount64, Theme.Accent, Theme.Text);
+            };
+        }
+        _songButton.GlyphColor = Theme.Accent;
+        _songPulse.Start();
+    }
+
+    /// <summary>
+    /// The tab to listen to: of the person's tabs making sound, the one that began last, on
+    /// any site. Agents' windows are never listened to.
+    /// </summary>
+    private static Tab? PlayingTab(AppSession session)
+        => PersonTabs(session).Where(t => t.IsPlayingAudio).MaxBy(t => t.SoundStartedUtc ?? DateTime.MinValue);
+
+    /// <summary>
+    /// "What song is this?": listens to the tab playing (<see cref="Music.SongListener.IdentifyAsync"/>)
+    /// and puts the answer in the song panel.
+    /// </summary>
+    private async Task ListenForSongAsync()
+    {
+        if (_session is not { } session || _songPanel is not { } panel || _identifying)
+            return;
+        // Set before anything that can throw, and always reset: a flag left set would make
+        // every later press do nothing, and this runs unobserved.
+        _identifying = true;
+        string site = "";
+        try
+        {
+            if (PlayingTab(session) is not { } tab)
+            {
+                DebugLog.Write("what song is this: nothing is playing");
+                panel.SetAnswer(SongAnswer.NothingPlaying, "");
+                return;
+            }
+            site = NowPlaying.SiteOf(tab.Url);
+            PulseSongButton(true);
+            panel.SetAnswer(SongAnswer.Listening, site.Length > 0 ? "To the tab playing on " + site : "To the tab playing");
+            var found = await session.Songs.IdentifyAsync(tab, DateTime.UtcNow);
+            DebugLog.Write(found is null
+                ? "what song is this: nothing heard"
+                : $"what song is this: {(found.Song is { } song ? song.Title + " by " + song.Artist : "none")}{(found.ByShazam ? " (Shazam)" : $", score {found.Score}, next best {found.RunnerUp}, of {found.Known} songs")}");
+            var answer = SongAnswer.Of(found, session.Settings.LearnSongs || session.FillingSongLibrary);
+            if (found?.Song is { } named)
+            {
+                // Kept for the panel's list of earlier songs, only on this computer.
+                session.SongHistory.Add(new Music.HeardSong(named.Title, named.Artist, answer.Source, site, DateTime.UtcNow));
+            }
+            if (!panel.IsDisposed)
+            {
+                panel.SetHistory(session.SongHistory.Songs);
+                panel.SetAnswer(answer, site.Length > 0 ? "Heard on " + site : "");
+                if (!panel.Visible && !_songButton.IsDisposed)
+                    SongAnswerWaiting = true;
+            }
+        }
+        catch (Exception ex)
+        {
+            DebugLog.WriteAlways($"what song a tab plays could not be found: {ex.Message}");
+            if (!panel.IsDisposed)
+                panel.SetAnswer(SongAnswer.Failed, "");
+        }
+        finally
+        {
+            _identifying = false;
+            PulseSongButton(false);
+        }
+    }
+
+    /// <summary>Brings the tab now playing to the front, in whichever of the person's windows it is.</summary>
+    private async Task GoToMediaTabAsync()
+    {
+        if (_session is not { } session || _mediaTab is not { } tab)
+            return;
+        foreach (var window in session.Windows.ToArray())
+        {
+            if (window.OpenedByAgent || window.IsDisposed || window.Tabs is not { } tabs || !tabs.AllTabs.Contains(tab))
+                continue;
+            try
+            {
+                if (tab.TuckedAway)
+                    await tabs.BringBackAsync(tab);
+                else
+                    await tabs.ActivateAsync(tab);
+                window.ShowToPerson();
+                tab.FocusPage();
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteAlways($"the tab playing could not be shown: {ex.Message}");
+                ShowMessage("That tab could not be shown.");
+            }
+            return;
+        }
+        ShowMessage("That tab has closed.");
+    }
+
+    /// <summary>The window of the person's that holds this tab, on its strip or tucked away.</summary>
+    private static MainForm? PersonWindowOf(AppSession session, Tab tab)
+        => session.Windows.ToArray().FirstOrDefault(w => !w.OpenedByAgent && !w.IsDisposed && w.Tabs is { } tabs && tabs.AllTabs.Contains(tab));
+
+    /// <summary>
+    /// The panel's Hide tab: the tab now playing leaves the strip and goes on playing, and the
+    /// panel stays up, now offering it back. The toolbar's note stays for as long as it is hidden.
+    /// </summary>
+    private async Task HideMediaTabAsync()
+    {
+        if (_session is not { } session || _mediaTab is not { } tab || PersonWindowOf(session, tab) is not { } window)
+            return;
+        if (!ReferenceEquals(_mediaPanelTab, tab))
+            return;   // the control has just moved on: the panel is still describing another tab
+        try
+        {
+            await window.Tabs!.TuckAwayAsync(tab);
+            // The hidden page may have had the keyboard, as a closed one does; see CloseTabAsync.
+            if (window.Tabs.ActiveTab is { } now && ReferenceEquals(window, this))
+                now.FocusPage();
+            window.UpdateChrome(forceAddressBar: true);
+            UpdateMediaButton();
+            if (_mediaPanel is { Visible: true })
+                await RefreshMediaPanelAsync(tab);
+        }
+        catch (Exception ex)
+        {
+            DebugLog.WriteAlways($"the tab playing could not be hidden: {ex.Message}");
+            ShowMessage("That tab could not be hidden.");
+        }
+    }
+
+    /// <summary>The panel's Close tab, for a tab tucked away: it has no strip to close it from.</summary>
+    private async Task CloseMediaTabAsync()
+    {
+        if (_session is not { } session || _mediaTab is not { } tab || PersonWindowOf(session, tab) is not { } window)
+            return;
+        // A tab that began to play this moment has taken over the control, and the panel says so
+        // only once its page has answered: the button pressed was for the hidden one.
+        if (!tab.TuckedAway || !ReferenceEquals(_mediaPanelTab, tab))
+            return;
+        try
+        {
+            await window.Tabs!.CloseTabAsync(tab);
+            UpdateMediaButton();
+        }
+        catch (Exception ex)
+        {
+            DebugLog.WriteAlways($"the tab playing could not be closed: {ex.Message}");
+            ShowMessage("That tab could not be closed.");
+        }
+    }
 
     private void LayoutToolbar()
     {
         // Right to left, off the widths the buttons actually have rather than the ones
         // they had at 96 dpi. See ToolbarLayout for what that cost.
-        GlyphButton[] rightHand = [_menuButton, _bookmarkButton, _downloadsButton];
+        GlyphButton[] rightHand = ToolbarButtons;
         int gap = Scaled(4);
         int[] lefts = ToolbarLayout.RightToLeft(
             _toolbar.Width, rightHand.Select(b => b.Width).ToArray(), gap, Scaled(8));
@@ -500,135 +1616,600 @@ public sealed class MainForm : Form
     }
 
     /// <summary>
-    /// Opens the main menu against the screen the button is actually on.
+    /// Opens the main menu, or closes it when it is open. It is placed on the screen the
+    /// button is actually on (<see cref="MenuPlacement"/>): left to itself a drop-down slid
+    /// onto the neighbouring monitor, measured with three side by side.
     ///
-    /// Left to itself the drop-down slides onto the neighbouring monitor rather than
-    /// opening the other way, and on a desktop with monitors either side it lands on a
-    /// different screen from the window. Measured with three monitors side by side: a
-    /// button 48px from a monitor's right edge put the menu at x=0, on the next screen
-    /// along. Asking for the other direction only moves the problem to the left edge,
-    /// so the position is worked out here and kept inside the button's own screen.
-    ///
-    /// The items have to exist before they can be measured, so they are built here, and
-    /// only here. Building them again from an Opening handler was not free: each build
-    /// walks the VPN profile directory several times over, so a second one put a dozen
-    /// synchronous directory reads on the UI thread every time the menu was opened.
+    /// The entries are built here, each time, so what the menu says is what is true when it
+    /// opens: the zoom of the tab in front, whether the blocker is on, the vpn in force.
     /// </summary>
-    private void ShowMainMenu()
+    private void ToggleMainMenu()
     {
-        RebuildMenuItems();
-        var button = new Rectangle(_menuButton.PointToScreen(Point.Empty), _menuButton.Size);
-        // FromRectangle, not FromControl: a window straddling two monitors is mostly on
-        // one of them while this button is on the other, and the button is what matters.
-        _menu.Show(MenuPlacement.For(
-            button, _menu.GetPreferredSize(Size.Empty), Screen.FromRectangle(button).WorkingArea));
+        _downloadsPanel?.Dismiss();
+        _historyPanel?.Dismiss();
+        _mediaPanel?.Dismiss();
+        _phonePanel?.Dismiss();
+        _songPanel?.Dismiss();
+        _pricePanel?.Dismiss();
+        _mainMenu ??= new MainMenuFlyout();
+        if (_mainMenu.Visible)
+        {
+            _mainMenu.Dismiss();
+            return;
+        }
+        if (_mainMenu.JustDismissed)
+            return;   // the click on the button that just closed it
+        _mainMenu.Open(this, _menuButton, MainMenuEntries());
     }
 
-    private void BuildMenu()
+    /// <summary>
+    /// Opens the downloads panel from its button, or closes it. Ctrl+J still goes straight
+    /// to the full page, and the panel's last line does too.
+    /// </summary>
+    private void ToggleDownloadsPanel()
     {
-        _menu = new ContextMenuStrip { Renderer = new ChromeRenderer() };
-        RebuildMenuItems();
+        if (_session is null)
+        {
+            OpenDownloads();
+            return;
+        }
+        _mainMenu?.Dismiss();
+        _historyPanel?.Dismiss();
+        _mediaPanel?.Dismiss();
+        _phonePanel?.Dismiss();
+        _songPanel?.Dismiss();
+        _pricePanel?.Dismiss();
+        var panel = DownloadsPanel(_session);
+        if (panel.Visible)
+        {
+            panel.Dismiss();
+            return;
+        }
+        if (panel.JustDismissed)
+            return;
+        panel.ShowFromButton(this, _downloadsButton);
     }
 
-    private void RebuildMenuItems()
+    /// <summary>
+    /// A download just started from a tab in this window: show it in the panel, which goes
+    /// again by itself. Only for the person: an agent's window, a window in the background
+    /// or one showing a film fullscreen gets nothing put over it.
+    /// </summary>
+    private void ShowNewDownload()
     {
-        // Snapshot, clear, then dispose. Disposing an item removes it from Items, so
-        // disposing them in a loop over Items throws on the second one and leaves the
-        // menu half torn down: MenuRebuildTests keeps that fact. Without this every
-        // submenu the viewer has opened keeps its window handle for the life of the
-        // process, and an undisposed control with a handle is never collected.
-        var replaced = _menu.Items.Cast<ToolStripItem>().ToArray();
-        _menu.Items.Clear();
-        foreach (var item in replaced)
-            item.Dispose();
-        _menu.Items.Add(new ToolStripMenuItem("New tab\tCtrl+T", null, (_, _) => _ = NewTabAsync()));
-        _menu.Items.Add(new ToolStripMenuItem("Reopen closed tab\tCtrl+Shift+T", null, (_, _) => _ = ReopenClosedTabAsync()));
-        _menu.Items.Add(new ToolStripSeparator());
+        if (_session is null || _closing || OpenedByAgent || IsPageFullScreen || !Visible
+            || WindowState == FormWindowState.Minimized || GetForegroundWindow() != Handle)
+            return;
+        if (_mainMenu is { Visible: true } || _mediaPanel is { Visible: true } || _songPanel is { Visible: true } || _pricePanel is { Visible: true })
+            return;
+        DownloadsPanel(_session).ShowForNewDownload(this, _downloadsButton);
+    }
 
+    /// <summary>
+    /// The menu's History tile: the last few places in a panel under the menu button, with
+    /// the way through to the full page. Ctrl+H still goes straight to the page.
+    /// </summary>
+    private void ShowHistoryPanel()
+    {
+        if (_session is not { } session)
+        {
+            OpenHistory();
+            return;
+        }
+        _mainMenu?.Dismiss();
+        _downloadsPanel?.Dismiss();
+        _phonePanel?.Dismiss();
+        _songPanel?.Dismiss();
+        _pricePanel?.Dismiss();
+        _mediaPanel?.Dismiss();
+        _historyPanel ??= new HistoryFlyout(
+            () => session.History.TryRead(max: 200),
+            url => { ClaimForPerson(); _ = NavigateActiveAsync(url); },
+            OpenHistory);
+        _historyPanel.ShowFromButton(this, _menuButton);
+    }
+
+    /// <summary>The menu's Downloads tile: the downloads panel, hanging from its own button.</summary>
+    private void ShowDownloadsPanel()
+    {
+        if (_session is not { } session)
+        {
+            OpenDownloads();
+            return;
+        }
+        _mainMenu?.Dismiss();
+        _historyPanel?.Dismiss();
+        _mediaPanel?.Dismiss();
+        _songPanel?.Dismiss();
+        _pricePanel?.Dismiss();
+        DownloadsPanel(session).ShowFromButton(this, _downloadsButton);
+    }
+
+    /// <summary>
+    /// Opens the agents panel from its button, or closes it: who has used the browser,
+    /// what each did last, and their tabs, any of which can be brought forward.
+    /// </summary>
+    private void ToggleAgentsPanel()
+    {
+        if (_session is not { } session)
+            return;
+        HookAgents();
+        _mainMenu?.Dismiss();
+        _downloadsPanel?.Dismiss();
+        _historyPanel?.Dismiss();
+        _mediaPanel?.Dismiss();
+        _phonePanel?.Dismiss();
+        _songPanel?.Dismiss();
+        _pricePanel?.Dismiss();
+        if (_agentsPanel is null)
+        {
+            _agentsPanel = new AgentsFlyout(session.Agents.Snapshot, AgentTab, id => _ = ShowAgentTabAsync(id), AgentApiLine, OpenAgentsPage);
+            session.Agents.Changed += _agentsPanel.AgentsChanged;
+        }
+        if (_agentsPanel.Visible)
+        {
+            _agentsPanel.Dismiss();
+            return;
+        }
+        if (_agentsPanel.JustDismissed)
+            return;
+        _agentsPanel.ShowFrom(this, _agentsButton);
+    }
+
+    /// <summary>
+    /// Opens the phone panel from its button, or closes it: send the page, a file or a
+    /// message to the phone, see what came from it, pair one, or turn the drop on.
+    /// </summary>
+    private void TogglePhonePanel()
+    {
+        if (_session is not { } session)
+            return;
+        var panel = PhonePanel(session);
+        if (panel.Visible)
+        {
+            panel.Dismiss();
+            return;
+        }
+        if (panel.JustDismissed)
+            return;
+        ShowPhonePanel(session);
+    }
+
+    private PhoneFlyout PhonePanel(AppSession session)
+    {
+        if (_phonePanel is null)
+        {
+            _phonePanel = new PhoneFlyout(session.Drop, new PhoneActions(
+                IsRunning: () => _session?.PhoneBridge?.IsRunning == true,
+                CanSendPage: () => Tabs?.ActiveTab is { } tab && !HomePage.IsHome(tab.Url),
+                SendPage: SendPageToPhone,
+                Toggle: TogglePhoneBridge,
+                Pair: ShowPairingLink,
+                ShowAll: OpenDrop,
+                OpenUrl: url => { ClaimForPerson(); _ = NewTabAsync(url); },
+                Say: ShowMessage));
+            session.Drop.Changed += _phonePanel.DropChanged;
+            _phonePanel.Dismissed += (_, _) => MarkDropSeen();
+        }
+        return _phonePanel;
+    }
+
+    private void ShowPhonePanel(AppSession session)
+    {
+        _mainMenu?.Dismiss();
+        _downloadsPanel?.Dismiss();
+        _historyPanel?.Dismiss();
+        _mediaPanel?.Dismiss();
+        _agentsPanel?.Dismiss();
+        _songPanel?.Dismiss();
+        _pricePanel?.Dismiss();
+        MarkDropSeen();
+        PhonePanel(session).ShowFromButton(this, _phoneButton);
+    }
+
+    /// <summary>
+    /// A file dragged over the phone button opens the panel under it, so it can be let go
+    /// there or on the panel. Only while the drop is on: off, the drag is refused.
+    /// </summary>
+    private void OnPhoneButtonDragEnter(object? sender, DragEventArgs e)
+    {
+        if (_session is not { } session)
+        {
+            e.Effect = DragDropEffects.None;
+            return;
+        }
+        var panel = PhonePanel(session);
+        if (!panel.Visible)
+            ShowPhonePanel(session);
+        panel.OnDragEnter(sender, e);
+    }
+
+    /// <summary>Everything from the phone up to now has been seen: the dot goes, in every window.</summary>
+    private void MarkDropSeen()
+    {
+        if (_session is not { } session)
+            return;
+        session.DropSeenUtc = DateTime.UtcNow;
+        foreach (var window in session.Windows)
+            window.UpdatePhoneButton();
+    }
+
+    /// <summary>The drop changed, on whatever thread changed it.</summary>
+    private void OnDropChanged(object? sender, EventArgs e)
+    {
+        if (_closing || IsDisposed || !IsHandleCreated)
+            return;
+        try { BeginInvoke(UpdatePhoneButton); }
+        catch (InvalidOperationException) { }   // the handle went between the check and the call
+    }
+
+    /// <summary>A dot on the phone button for anything from the phone not seen yet; dim while the drop is off.</summary>
+    private void UpdatePhoneButton()
+    {
+        if (_session is not { } session || _phoneButton.IsDisposed)
+            return;
+        // Open, the panel is showing it: seen.
+        int unseen = _phonePanel is { Visible: true } ? 0 : UnseenFromPhone(session.Drop.Items, session.DropSeenUtc);
+        bool running = session.PhoneBridge?.IsRunning == true;
+        Color? dot = unseen > 0 ? Theme.Accent : null;
+        if (_phoneButton.Dot != dot)
+            _phoneButton.Dot = dot;
+        var ink = running ? Theme.Text : Theme.TextDim;
+        if (_phoneButton.GlyphColor != ink)
+            _phoneButton.GlyphColor = ink;
+        string name = unseen switch
+        {
+            0 => running ? "Phone drop" : "Phone drop (off)",
+            1 => "Phone drop, 1 new from your phone",
+            _ => $"Phone drop, {unseen} new from your phone",
+        };
+        if (_phoneButton.AccessibleName != name)
+            _phoneButton.AccessibleName = name;
+    }
+
+    /// <summary>How many things came from the phone after <paramref name="seenUtc"/>.</summary>
+    internal static int UnseenFromPhone(IReadOnlyList<DropItem> items, DateTime seenUtc)
+        => items.Count(i => i.From == "phone" && i.AddedUtc > seenUtc);
+
+    /// <summary>Listens for agents acting, once this window has a session to listen to.</summary>
+    private void HookAgents()
+    {
+        if (_session is not { } session || ReferenceEquals(_agentsHookedTo, session))
+            return;
+        session.Agents.Changed += OnAgentsChanged;
+        session.Asks.Changed += OnAsksChanged;
+        _agentsHookedTo = session;
+        if (IsHandleCreated)
+            BeginInvoke(UpdateAskBar);
+    }
+
+    /// <summary>An agent asked the person something, or it was answered, on whichever thread.</summary>
+    private void OnAsksChanged()
+    {
+        if (_closing || IsDisposed || !IsHandleCreated)
+            return;
+        try
+        {
+            BeginInvoke(() =>
+            {
+                if (!_closing && !IsDisposed)
+                    UpdateAskBar();
+            });
+        }
+        catch (InvalidOperationException) { }   // the handle went between the check and the call
+    }
+
+    /// <summary>
+    /// Shows the oldest question agents are waiting on, in the person's windows only, and
+    /// flashes the window's taskbar button when a new one comes in while they are elsewhere.
+    /// </summary>
+    private void UpdateAskBar()
+    {
+        if (_session is not { } session || _closing || IsDisposed)
+            return;
+        IReadOnlyList<AgentQuestion> waiting = _openedByAgent ? [] : session.Asks.Pending(DateTime.UtcNow);
+        var first = waiting.Count > 0 ? waiting[0] : null;
+        _askBar.SetQuestions(waiting, first is not null && LatestTabOf(first.AgentKey) is not null);
+        _askBar.Visible = first is not null;
+        if (first is not null && first.Id != _askShown && IsHandleCreated && !HiddenForAgent)
+        {
+            var flash = new FLASHWINFO
+            {
+                cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<FLASHWINFO>(),
+                hwnd = Handle,
+                dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG,
+            };
+            FlashWindowEx(ref flash);
+        }
+        _askShown = first?.Id;
+    }
+
+    /// <summary>The newest tab an agent has worked in that is still open, by id, or null.</summary>
+    private string? LatestTabOf(string agentKey)
+    {
+        if (_session is not { } session)
+            return null;
+        var tabs = session.Agents.Snapshot().FirstOrDefault(a => a.Key == agentKey)?.TabIds ?? [];
+        return tabs.Reverse().FirstOrDefault(id => FindTab(session, id) is not null);
+    }
+
+    /// <summary>An agent acted, on the agent server's thread.</summary>
+    private void OnAgentsChanged()
+    {
+        if (_closing || IsDisposed || !IsHandleCreated)
+            return;
+        try
+        {
+            BeginInvoke(() =>
+            {
+                // Queued before the window closed and run after: its timer is disposed by then.
+                if (_closing || IsDisposed)
+                    return;
+                UpdateAgentsButton();
+                // An agents page open in this window shows it, a quarter second later at most.
+                _agentsPushPending = true;
+                _pagePushTimer.Start();
+            });
+        }
+        catch (InvalidOperationException) { }   // the handle went between the check and the call
+    }
+
+    /// <summary>The dot on the agents button while an agent is active, gone 30 seconds after.</summary>
+    private void UpdateAgentsButton()
+    {
+        if (_session is not { } session)
+            return;
+        HookAgents();
+        bool active = session.Agents.AnyActive(DateTime.UtcNow);
+        _agentsButton.Dot = active ? Theme.Live : null;
+        _agentsButton.AccessibleName = active ? "Agents (an agent is working)" : "Agents";
+        UpdateAgentBanner();   // its task may have changed
+    }
+
+    /// <summary>A tab by id, in any window, as the agents panel shows it.</summary>
+    private AgentTabInfo? AgentTab(string id)
+    {
+        foreach (var window in _session?.Windows ?? [])
+        {
+            if (window.Tabs?.Tabs.FirstOrDefault(t => t.Id == id) is { } tab)
+                return new AgentTabInfo(tab.Id, tab.Title, InternalPages.NameOf(tab.Url), window.HiddenForAgent,
+                    InAgentWindow: window.OpenedByAgent, Asleep: tab.State is TabState.Suspended or TabState.Discarded);
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Brings an agent's tab forward: its window to the front, restored if minimised, with
+    /// the tab chosen. An agent's window is a window like any other, only opened behind,
+    /// so this is all "opening their hidden tab" needs.
+    /// </summary>
+    private async Task ShowAgentTabAsync(string id)
+    {
+        foreach (var window in _session?.Windows ?? [])
+        {
+            if (window.Tabs?.Tabs.FirstOrDefault(t => t.Id == id) is not { } tab)
+                continue;
+            try
+            {
+                await window.Tabs.ActivateAsync(tab);
+                window.ShowToPerson();   // out of hiding, if it was hidden
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteAlways($"an agent's tab could not be shown: {ex.Message}");
+                ShowMessage("That tab could not be shown.");
+            }
+            return;
+        }
+        ShowMessage("That tab has closed.");
+    }
+
+    /// <summary>The agents panel's last line: whether agents can connect, and where.</summary>
+    private string AgentApiLine()
+        => _session is { } s && s.Settings.AgentServerEnabled
+            ? $"Agent API on 127.0.0.1:{s.Settings.AgentServerPort} \u00B7 token protected"
+            : "Agent API off. Turn it on in Settings.";
+
+    private DownloadsFlyout DownloadsPanel(AppSession session)
+        => _downloadsPanel ??= new DownloadsFlyout(session.Downloads, OpenDownloads, ShowMessage);
+
+    /// <summary>
+    /// What the main menu holds, in order. Everything the old list had is here; the vpn,
+    /// phone drop and bookmark lists open to the side exactly as they did, built by the same
+    /// methods.
+    /// </summary>
+    private IReadOnlyList<MenuEntry> MainMenuEntries()
+    {
+        var blocker = _session?.Blocker;
+        return
+        [
+            new MenuAction("New tab", "Ctrl+T", () => { ClaimForPerson(); _ = NewTabAsync(); }, MenuGlyphs.NewTab),
+            new MenuSubmenu("New tab in profile", ProfilesMenuDetail, BuildProfilesMenu, MenuGlyphs.NewTab),
+            new MenuAction("New window", "Ctrl+N", () => _ = NewWindowAsync(), MenuGlyphs.NewWindow),
+            new MenuAction("Reopen closed tab", "Ctrl+Shift+T", () => { ClaimForPerson(); _ = ReopenClosedTabAsync(); }, MenuGlyphs.Reopen),
+            new MenuSeparator(),
+            new MenuTiles(
+            [
+                new MenuTile(MenuGlyphs.History, "History", ShowHistoryPanel),
+                new MenuTile(Glyphs.Download, "Downloads", ShowDownloadsPanel,
+                    () => (_session?.Downloads.RunningCount ?? 0) is > 0 and var n ? n.ToString(System.Globalization.CultureInfo.CurrentCulture) : null),
+                new MenuTile(MenuGlyphs.Bookmarks, "Bookmarks", OpenBookmarks),
+            ]),
+            new MenuSeparator(),
+            new MenuAction("Bookmark this page", "Ctrl+D", ToggleBookmark, Glyphs.StarOutline),
+            new MenuSubmenu("Bookmarks", () => ShownBookmarks is { Items.Count: > 0 and var count } ? count.ToString("N0", System.Globalization.CultureInfo.CurrentCulture) : null,
+                BuildBookmarksMenu, MenuGlyphs.Bookmarks),
+            new MenuZoom(
+                () => (int)Math.Round((Tabs?.ActiveTab?.ZoomFactor ?? 1.0) * 100),
+                () => ZoomBy(-0.1), () => ZoomBy(0.1), ZoomReset),
+            new MenuAction("Find in page", "Ctrl+F", OpenFind, MenuGlyphs.Find),
+            new MenuToggle("Mute tab", () => "Ctrl+M", () => Tabs?.ActiveTab?.IsMuted == true,
+                Tabs?.ActiveTab is null ? null : ToggleMuteActiveTab, MenuGlyphs.Mute),
+            new MenuAction("Print", "Ctrl+P", PrintActive, MenuGlyphs.Print),
+            new MenuAction("Save as PDF", null, () => _ = SaveAsPdfAsync(), MenuGlyphs.Save),
+            new MenuSeparator(),
+            new MenuToggle("Ad blocking",
+                // "no host list" rather than a count, because the built-in path rules mean the
+                // count is never zero, and "5 rules" would read like a list had loaded.
+                () => blocker?.HasHostList == true ? $"{blocker.RuleCount:N0} rules" : "no host list",
+                () => blocker?.Enabled == true,
+                blocker is null ? null : ToggleBlocking, MenuGlyphs.Shield),
+            .. RelaxEntry(),
+            new MenuSubmenu("VPN", VpnMenuDetail, BuildVpnMenu, MenuGlyphs.Vpn),
+            new MenuSubmenu("Phone drop", () => _session?.PhoneBridge?.IsRunning == true ? "on" : "off", BuildPhoneMenu, MenuGlyphs.Phone),
+            new MenuSeparator(),
+            new MenuFooter(
+            [
+                new MenuAction("Settings", null, OpenSettings, MenuGlyphs.Settings),
+                new MenuAction("DevTools", "F12", OpenDevTools, MenuGlyphs.DevTools),
+                new MenuSubmenu("More", () => null, BuildMoreToolsMenu, Glyphs.More),
+            ]),
+        ];
+    }
+
+    /// <summary>The vpn line's state, from what the engine runs with: see BuildVpnMenu.</summary>
+    private string? VpnMenuDetail()
+    {
+        if (_session is null)
+            return "not ready";
+        if (!ProxyInForce)
+            return "off";
+        return _session.Vpn.ActiveProfileName ?? VpnTunnel.ResolveProfile(_settings.VpnProfile)?.Name ?? "on";
+    }
+
+    /// <summary>
+    /// The menu's "Relax blocking on this site" switch, for the site in front; nothing on a
+    /// page that is not a web page. See <see cref="Blocking.RelaxedSites"/>.
+    /// </summary>
+    private IEnumerable<MenuEntry> RelaxEntry()
+    {
+        string site = Blocking.RelaxedSites.SiteOf(Tabs?.ActiveTab?.Url);
+        if (site.Length == 0)
+            yield break;
+        yield return new MenuToggle($"Relax blocking on {site}",
+            () => IsRelaxed(site) ? "ads load, sped up" : null,
+            () => IsRelaxed(site),
+            () => SetRelaxed(site, !IsRelaxed(site)),
+            MenuGlyphs.Relax);
+    }
+
+    private bool IsRelaxed(string site) => Blocking.RelaxedSites.Parse(_settings.RelaxedSites).Contains(site);
+
+    /// <summary>
+    /// Relaxes blocking on a site, or stops, and reloads the tab in front when it is on that
+    /// site: the page script is given to a page as it is created, so the page showing has
+    /// the old one until it loads again.
+    /// </summary>
+    private void SetRelaxed(string site, bool relaxed)
+    {
+        if (_session is not { } session)
+            return;
+        _settings.RelaxedSites = Blocking.RelaxedSites.With(_settings.RelaxedSites, site, relaxed);
+        SaveSettingsOrSay(StillInForce);
+        ApplyLiveSettings(session);
+        if (Tabs?.ActiveTab is { } tab && Blocking.RelaxedSites.SiteOf(tab.Url) == site)
+            tab.Reload();
+        ShowMessage(relaxed ? $"Blocking relaxed on {site}: its ads load and video ads are muted and sped up." : $"Blocking back on for {site}.");
+    }
+
+    private void ToggleBlocking()
+    {
+        var blocker = _session?.Blocker;
+        if (blocker is null)
+            return;
+        blocker.Enabled = !blocker.Enabled;
+        _settings.BlocklistEnabled = blocker.Enabled;
+        SaveSettingsOrSay(StillInForce);   // in force either way; this only says if it will not last
+        UpdateStatus();
+    }
+
+    /// <summary>Bookmarks side list: the bar, the page, then every bookmark.</summary>
+    private ToolStripMenuItem BuildBookmarksMenu()
+    {
         var bookmarks = new ToolStripMenuItem("Bookmarks");
-        bookmarks.DropDownItems.Add(new ToolStripMenuItem("Bookmark this page\tCtrl+D", null, (_, _) => ToggleBookmark()));
         bookmarks.DropDownItems.Add(new ToolStripMenuItem("Show bookmarks bar\tCtrl+Shift+B", null, (_, _) => ToggleBookmarksBar())
         {
             Checked = _settings.ShowBookmarksBar,
         });
         bookmarks.DropDownItems.Add(new ToolStripMenuItem("Manage bookmarks\tCtrl+Shift+O", null, (_, _) => OpenBookmarks()));
-        if (_session is { Bookmarks.Items.Count: > 0 })
+        if (ShownBookmarks is { Items.Count: > 0 } shown)
         {
             bookmarks.DropDownItems.Add(new ToolStripSeparator());
-            foreach (var bookmark in _session.Bookmarks.Items)
+            foreach (var bookmark in shown.Items)
             {
                 var item = new ToolStripMenuItem(Truncate(bookmark.Title, 60)) { ToolTipText = bookmark.Url };
                 var url = bookmark.Url;
-                item.Click += (_, _) => _ = NavigateActiveAsync(url);
+                item.Click += (_, _) => { ClaimForPerson(); _ = NavigateActiveAsync(url); };
                 bookmarks.DropDownItems.Add(item);
             }
         }
-        _menu.Items.Add(bookmarks);
-        _menu.Items.Add(new ToolStripMenuItem("History\tCtrl+H", null, (_, _) => OpenHistory()));
-        int running = _session?.Downloads.RunningCount ?? 0;
-        _menu.Items.Add(new ToolStripMenuItem(
-            running > 0 ? $"Downloads ({running} running)\tCtrl+J" : "Downloads\tCtrl+J",
-            null, (_, _) => OpenDownloads()));
-        _menu.Items.Add(new ToolStripSeparator());
+        return bookmarks;
+    }
 
-        _menu.Items.Add(new ToolStripMenuItem("Find in page\tCtrl+F", null, (_, _) => OpenFind()));
-
-        var zoom = new ToolStripMenuItem($"Zoom ({(Tabs?.ActiveTab?.ZoomFactor ?? 1.0) * 100:0}%)");
-        zoom.DropDownItems.Add(new ToolStripMenuItem("Zoom in\tCtrl++", null, (_, _) => ZoomBy(0.1)));
-        zoom.DropDownItems.Add(new ToolStripMenuItem("Zoom out\tCtrl+-", null, (_, _) => ZoomBy(-0.1)));
-        zoom.DropDownItems.Add(new ToolStripMenuItem("Reset\tCtrl+0", null, (_, _) => ZoomReset()));
-        _menu.Items.Add(zoom);
-
-        _menu.Items.Add(new ToolStripMenuItem("Mute tab\tCtrl+M", null, (_, _) => ToggleMuteActiveTab())
-        {
-            Checked = Tabs?.ActiveTab?.IsMuted == true,
-        });
-        _menu.Items.Add(new ToolStripMenuItem("Print…\tCtrl+P", null, (_, _) => PrintActive()));
-        _menu.Items.Add(new ToolStripMenuItem("Save as PDF…", null, async (_, _) => await SaveAsPdfAsync()));
-        _menu.Items.Add(new ToolStripSeparator());
-
-        _menu.Items.Add(new ToolStripMenuItem("Sleep background tabs now", null, async (_, _) =>
-        {
-            await RunLifecycleTickAsync(forceSuspend: true);
-            UpdateStatus();
-            ShowMessage("Background tabs put to sleep.");
-        }));
-
-        var blocker = _session?.Blocker;
-        // "no host list" rather than a count, because the built-in path rules mean the
-        // count is never zero now, and "5 rules" would read like a list had loaded.
-        string rules = blocker?.HasHostList == true
-            ? $"{blocker.RuleCount:N0} rules"
-            : "no host list";
-        var blocking = new ToolStripMenuItem($"Ad/tracker blocking ({(blocker?.Enabled == true ? "on" : "off")}, {rules})")
-        {
-            Checked = blocker?.Enabled == true,
-        };
-        blocking.Click += (_, _) =>
-        {
-            if (blocker is null)
-                return;
-            blocker.Enabled = !blocker.Enabled;
-            _settings.BlocklistEnabled = blocker.Enabled;
-            SaveSettingsOrSay(StillInForce);   // in force either way; this only says if it will not last
-            UpdateStatus();
-        };
-        _menu.Items.Add(blocking);
-        _menu.Items.Add(new ToolStripMenuItem("Update blocklist (StevenBlack hosts)", null, async (_, _) => await UpdateBlocklistAsync(silent: false)));
-
-        _menu.Items.Add(BuildVpnMenu());
-        _menu.Items.Add(BuildPhoneMenu());
-        _menu.Items.Add(new ToolStripSeparator());
-
-        _menu.Items.Add(new ToolStripMenuItem("Browser task manager", null, (_, _) => Tabs?.ActiveTab?.OpenTaskManager()));
-        _menu.Items.Add(new ToolStripMenuItem("DevTools\tF12", null, (_, _) => OpenDevTools()));
-        _menu.Items.Add(new ToolStripMenuItem("Dump memory CSV", null, (_, _) => DumpMemoryCsv()));
-        _menu.Items.Add(new ToolStripMenuItem("Settings…", null, (_, _) => OpenSettings()));
-        _menu.Items.Add(new ToolStripMenuItem("Open data folder", null, (_, _) =>
+    /// <summary>The tools nobody needs every day.</summary>
+    private ToolStripMenuItem BuildMoreToolsMenu()
+    {
+        var more = new ToolStripMenuItem("More");
+        more.DropDownItems.Add(new ToolStripMenuItem("Update blocklist (StevenBlack hosts)", null, async (_, _) => await UpdateBlocklistAsync(silent: false)));
+        more.DropDownItems.Add(new ToolStripMenuItem("Browser task manager", null, (_, _) => Tabs?.ActiveTab?.OpenTaskManager()));
+        more.DropDownItems.Add(new ToolStripMenuItem("Dump memory CSV", null, (_, _) => DumpMemoryCsv()));
+        more.DropDownItems.Add(new ToolStripMenuItem("Open data folder", null, (_, _) =>
         {
             Directory.CreateDirectory(Settings.DataDir);
             System.Diagnostics.Process.Start("explorer.exe", Settings.DataDir);
         }));
+        return more;
+    }
+
+    /// <summary>
+    /// A window of the person's own, with a new tab in it. Not an agent's window: it is
+    /// part of their session from the start.
+    /// </summary>
+    public async Task NewWindowAsync()
+    {
+        if (_session is null || _closing)
+            return;
+        MainForm? window = null;
+        try
+        {
+            window = new MainForm(_session, null, isSecondaryWindow: true, restore: null);
+            // Stepped down and right from this one, so the new window is seen to open
+            // rather than landing exactly on top and looking like nothing happened.
+            if (WindowState == FormWindowState.Normal)
+            {
+                window.StartPosition = FormStartPosition.Manual;
+                window.Bounds = CascadedBounds(Bounds, Scaled(32), Screen.FromControl(this).WorkingArea);
+            }
+            window.Show();
+            await window.Ready;
+            await window.NewTabAsync();
+        }
+        catch (Exception ex)
+        {
+            // Called from the menu and a shortcut as fire and forget: a failure here would
+            // otherwise vanish, and the person would only see that nothing opened.
+            DebugLog.WriteAlways($"a new window could not be opened: {ex.GetType().Name}: {ex.Message}");
+            // Half built, it would stay on screen empty and be saved into the session.
+            if (window is { IsDisposed: false })
+            {
+                try { window.Close(); }
+                catch (Exception closeError) { DebugLog.WriteAlways($"and could not be closed: {closeError.Message}"); }
+            }
+            if (!IsDisposed)
+                ShowMessage("Could not open a new window.");
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="from"/> moved down and right by <paramref name="step"/>, or back to
+    /// the top left of <paramref name="screen"/> when that would run off its bottom or right.
+    /// </summary>
+    internal static Rectangle CascadedBounds(Rectangle from, int step, Rectangle screen)
+    {
+        var r = new Rectangle(from.X + step, from.Y + step, from.Width, from.Height);
+        if (r.Right > screen.Right || r.Bottom > screen.Bottom)
+            r.Location = screen.Location;
+        return r;
     }
 
     private static string Truncate(string text, int max)
@@ -644,7 +2225,11 @@ public sealed class MainForm : Form
     protected override void OnActivated(EventArgs e)
     {
         base.OnActivated(e);
-        _session?.NoteActive(this);
+        // A window the person cannot see was not brought forward by them: choosing a saved
+        // account activates an agent's hidden window for a second (AccountPick), and that must
+        // not make it the window a request naming none goes to.
+        if (!HiddenForAgent)
+            _session?.NoteActive(this);
     }
 
     protected override async void OnShown(EventArgs e)
@@ -657,6 +2242,10 @@ public sealed class MainForm : Form
         {
             if (_session is null)
                 await StartSharedServicesAsync();
+            // Closed during that wait: its unsubscribing has already run, so anything added
+            // now would never be taken off and would keep the disposed window alive.
+            if (_closing || IsDisposed)
+                return;
             var session = _session!;
             session.AddWindow(this);
 
@@ -665,23 +2254,26 @@ public sealed class MainForm : Form
             // them has to be live in every one of them.
             session.Downloads.Changed += OnDownloadsChanged;
             session.Bookmarks.Changed += OnBookmarksChanged;
-            _bookmarksBar.SetBookmarks(session.Bookmarks.Items);
+            session.Profiles.Changed += OnProfilesChanged;
+            session.Drop.Changed += OnDropChanged;
+            SyncBookmarksBar(force: true);
+            UpdatePhoneButton();
             UpdateDownloadsButton();
             _pagePushTimer.Tick += (_, _) => PushToOwnPages();
 
             Tabs = new TabManager(session.Env, _hostPanel, session.Blocker);
+            Tabs.ResolveProfile = session.Profiles.Resolve;
+            // Read as each view is built, by then the window knows whose it is.
+            Tabs.IsAgentWindow = () => _openedByAgent;
+            Tabs.IsHiddenWindow = () => _hiddenForAgent;
             Tabs.Changed += (_, _) => UpdateChrome();
             Tabs.TabCreated += (_, tab) => WireTab(tab);
             Tabs.LastTabClosed += (_, _) => Close();
             _tabStrip.Bind(Tabs);
 
-            _lifecycle = new TabLifecycleManager(
-                TimeSpan.FromMinutes(Math.Max(1, _settings.SuspendAfterMinutes)),
-                TimeSpan.FromMinutes(Math.Max(2, _settings.DiscardAfterMinutes)));
-
-            Microsoft.Win32.SystemEvents.SessionSwitch += OnSessionSwitch;
-            _lifecycleTimer.Start();
             _statusTimer.Start();
+            _mediaTimer.Tick += (_, _) => UpdateMediaButton();
+            _mediaTimer.Start();
             // Once for the app. A freeze leaves nothing in the log by itself; this writes what
             // the browser had last been doing when the window stops answering.
             UiWatchdog.Start(this);
@@ -746,6 +2338,13 @@ public sealed class MainForm : Form
         _session.Env.Core.BrowserProcessExited += OnBrowserProcessExited;
         _session.Env.Core.NewBrowserVersionAvailable += OnNewBrowserVersionAvailable;
         _session.StartAgent();
+        var ui = SynchronizationContext.Current;
+        if (ui is not null)
+            _session.StartUBlockLite(work => ui.Post(_ => work(), null));
+        else
+            DebugLog.WriteAlways("uBO Lite updates not started: no UI context to hand results back to");
+        _session.StartSongCatalog();
+        HookAgents();
         _session.StartPhoneBridge();
         // Only the first window listens, or an arrival would notify once per window.
         _session.Drop.ItemAdded += OnDropItemArrived;
@@ -791,7 +2390,7 @@ public sealed class MainForm : Form
             return;
         // Not ContainsFocus: this runs on the pipe thread, where focus is always somebody
         // else's, so a link from another app always went to window 0.
-        var window = session.WindowInUse();
+        var window = session.WindowForPersonsLink();
         if (window is null || window.IsDisposed)
             return;
         window.BeginInvoke(() =>
@@ -814,7 +2413,7 @@ public sealed class MainForm : Form
         {
             // gergur:// names back into this install's own pages; anything else as it was.
             string url = InternalPages.Resolve(window.Tabs[i].Url) ?? window.Tabs[i].Url;
-            var tab = Tabs.AddSnapshotTab(new TabSnapshot(url, window.Tabs[i].Title));
+            var tab = Tabs.AddSnapshotTab(new TabSnapshot(url, window.Tabs[i].Title, window.Tabs[i].Profile ?? ""));
             if (i == window.ActiveIndex)
                 toActivate = tab;
         }
@@ -936,7 +2535,9 @@ public sealed class MainForm : Form
     {
         if (Tabs is null || from.Tabs is null)
             return;
-        bool sourceEmpties = from.Tabs.Tabs.Count == 1;
+        // A window with music tucked away stays for it, with a new tab in place of the last one.
+        bool leavesEmptyStrip = from.Tabs.Tabs.Count == 1;
+        bool sourceEmpties = leavesEmptyStrip && from.Tabs.TuckedAway.Count == 0;
         if (!from.OpenedByAgent)
             ClaimForPerson();   // their tab, so their window now
 
@@ -948,6 +2549,8 @@ public sealed class MainForm : Form
         tab.FocusPage();
         UpdateChrome(forceAddressBar: true);
 
+        if (leavesEmptyStrip && !sourceEmpties)
+            await from.NewTabAsync();
         if (sourceEmpties)
             from.Close();
         else
@@ -980,18 +2583,39 @@ public sealed class MainForm : Form
         BeginInvoke(() =>
         {
             _closing = true;
-            _session?.SaveSession();
+            _session?.BeginQuit();
             Application.Restart();
         });
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
-        // Not a child of this form, so closing the window does not take it with it, and
-        // it owns a window handle from the first time it is shown. Here rather than in
+        // Not children of this form, so closing the window does not take them with it, and
+        // each owns a window handle from the first time it is shown. Here rather than in
         // OnFormClosing, because that one can still be cancelled, and a live window with
         // a disposed menu would throw on the next click of the button.
-        _menu.Dispose();
+        _mainMenu?.Dispose();
+        _downloadsPanel?.Dispose();
+        _historyPanel?.Dispose();
+        _mediaPanel?.Dispose();
+        _mediaTip.Dispose();
+        _songPanel?.Dispose();
+        _pricePanel?.Dispose();
+        _songPulse?.Dispose();
+        _songTip.Dispose();
+        _priceTip.Dispose();
+        _profileTip.Dispose();
+        _watchGlow?.Dispose();
+        if (_agentsPanel is not null && _agentsHookedTo is not null)
+            _agentsHookedTo.Agents.Changed -= _agentsPanel.AgentsChanged;
+        _agentsPanel?.Dispose();
+        _phonePanel?.Dispose();
+        _hideTip.Dispose();
+        if (_agentsHookedTo is not null)
+        {
+            _agentsHookedTo.Agents.Changed -= OnAgentsChanged;
+            _agentsHookedTo.Asks.Changed -= OnAsksChanged;
+        }
         _memoryLabel.Dispose();   // in no strip now, so nothing else disposes it
         base.OnFormClosed(e);
     }
@@ -999,11 +2623,12 @@ public sealed class MainForm : Form
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         _closing = true;
-        Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch;
+        // The app going as a whole closes every window: saved once, as it begins.
+        if (QuitsTheApp(e.CloseReason))
+            _session?.BeginQuit();
         // Saved before this window drops out of the list, so closing the last one
-        // still records what it was holding.
+        // still records what it was holding. Nothing once the app is quitting.
         _session?.SaveSession();
-        _lifecycleTimer.Stop();
         _statusTimer.Stop();
         if (_tray is not null)
         {
@@ -1016,16 +2641,43 @@ public sealed class MainForm : Form
             _session.Drop.ItemAdded -= OnDropItemArrived;
             _session.Downloads.Changed -= OnDownloadsChanged;
             _session.Bookmarks.Changed -= OnBookmarksChanged;
+            _session.Profiles.Changed -= OnProfilesChanged;
+            _session.Drop.Changed -= OnDropChanged;
+            if (_phonePanel is not null)
+                _session.Drop.Changed -= _phonePanel.DropChanged;
         }
         _pagePushTimer.Stop();
         _pagePushTimer.Dispose();
+        _mediaTimer.Stop();
+        _mediaTimer.Dispose();
 
         Tabs?.DisposeAll(); // engine processes exit promptly once the last WebView is gone
         _session?.RemoveWindow(this); // stops the agent and tunnel when this was the last
         if (_session is null || _session.Windows.Count == 0)
             LastWindowClosed?.Invoke(this, EventArgs.Empty);
+        else if (QuitsWithThisWindow(HiddenForAgent, _session.Windows.Select(w => w.HiddenForAgent).ToList()))
+        {
+            // The person closed the last window they can see. Nothing left is on screen, the
+            // taskbar or Alt+Tab, so carrying on would be a browser running where nobody can
+            // find it: the agents' hidden windows go too, and with them the app. Each closes
+            // through its own queue, after this one has gone; the session file is not
+            // touched by them (AppSession.SessionOf: only agent windows left).
+            foreach (var hidden in _session.Windows.ToList())
+            {
+                if (!hidden.IsDisposed && hidden.IsHandleCreated)
+                    hidden.BeginInvoke(hidden.Close);
+            }
+        }
         base.OnFormClosing(e);
     }
+
+    /// <summary>
+    /// Whether closing a window should take the rest with it: it was one the person could
+    /// see, and every window left is an agent's, hidden. An agent closing its own hidden
+    /// window never does, and neither does the person closing one of two of theirs.
+    /// </summary>
+    internal static bool QuitsWithThisWindow(bool closingWasHidden, IReadOnlyList<bool> othersHidden)
+        => !closingWasHidden && othersHidden.Count > 0 && othersHidden.All(hidden => hidden);
 
     /// <summary>Whether this run's engine routes through the tunnel. See <see cref="BrowserEnvironment.ProxyInForce"/>.</summary>
     private bool ProxyInForce => _session?.Env.ProxyInForce ?? false;
@@ -1263,9 +2915,48 @@ public sealed class MainForm : Form
                 System.Diagnostics.Process.Start(exe, $"--wait-restart {Environment.ProcessId}");
         }
         catch { }
-        // An engine-flag change applies to the whole app, so every window goes.
-        foreach (var window in _session?.Windows.ToList() ?? [this])
-            window.Close();
+        // An engine-flag change applies to the whole app, so every window goes, saved once.
+        if (_session is { } session)
+            session.QuitAll();
+        else
+            Close();
+    }
+
+    /// <summary>
+    /// Whether a window closing for this reason is the whole app going: Application.Exit or
+    /// Restart, or Windows ending the session. Not a close of one window (the person's, or a
+    /// WM_CLOSE from outside, which reads as TaskManagerClosing and may be one window of several).
+    /// </summary>
+    internal static bool QuitsTheApp(CloseReason reason)
+        => reason is CloseReason.ApplicationExitCall or CloseReason.WindowsShutDown;
+
+    /// <summary>
+    /// What a later launch sent down the single-instance pipe: --quit quits the app (every window
+    /// saved once, then closed), anything else is a url to open. A quit that arrives before the
+    /// first window is up, or as the window picked closes, is written down and dropped.
+    /// </summary>
+    internal static void OnInstanceMessage(string message)
+    {
+        if (!SingleInstance.IsQuit(message))
+        {
+            OpenExternalUrl(message);
+            return;
+        }
+        // On the pipe thread: the window is picked from a copy of the list taken under its lock,
+        // and may be closing or gone by the time it is asked.
+        if (AppSession.Current?.WindowInUse() is not { } window)
+        {
+            DebugLog.WriteAlways("quit asked for before any window was up; nothing done");
+            return;
+        }
+        try
+        {
+            window.BeginInvoke(() => AppSession.Current?.QuitAll());
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+        {
+            DebugLog.WriteAlways($"quit asked for as its window went; nothing done: {ex.GetType().Name}");
+        }
     }
 
     // ------------------------------------------------------------------ tab wiring
@@ -1285,52 +2976,132 @@ public sealed class MainForm : Form
             if (!_closing)
                 ShowMessage(Tab.CouldNotStartMessage(tab.NextBuildAttemptUtc, DateTime.UtcNow));
         };
-        tab.PageLoaded += (_, _) => _session?.History.Append(tab.Url, tab.Title);
+        // Without Glitch Deals' token: its full search page carries it in the address until it takes it out.
+        tab.PageLoaded += (_, _) => _session?.History.Append(Shopping.GlitchDeals.WithoutToken(tab.Url), tab.Title);
+        tab.PageLoaded += (_, _) => OnPricePageLoaded(tab);
+        tab.DiscardedAfterHang += (_, _) =>
+        {
+            // Only for the page being looked at. Replaces the waiting message, which then has
+            // nothing of its own left to take down.
+            if (!_closing && Tabs?.ActiveTab == tab)
+                ShowMessage("The page stopped responding and was reloaded.");
+        };
+        // Only when it is the page being looked at: a background tab hanging is not news.
+        tab.NotRespondingChanged += (_, notResponding) =>
+        {
+            if (_closing)
+                return;
+            if (notResponding)
+            {
+                if (Tabs?.ActiveTab != tab)
+                    return;
+                _notRespondingTab = tab;
+                ShowMessage(NotRespondingText);
+            }
+            else
+            {
+                // Wherever the person has gone since: it is only ever our own words that are taken down.
+                if (_notRespondingTab == tab)
+                    _notRespondingTab = null;
+                ClearNotResponding();
+            }
+        };
         // A sign-in popup closing itself is the normal end of an OAuth handshake.
         // It still goes on the reopen stack, so a surprise close is one Ctrl+Shift+T away.
         tab.CloseRequested += (_, _) => _ = CloseTabAsync(tab);
+        // The person picking a Google account for a site, remembered for agents signing in there
+        // later. Never an agent's pick: not in an agent's window, nor in a tab (or the tab that
+        // opened it) an agent acted in just before.
+        tab.GoogleAccountChosen += (_, choice) =>
+        {
+            if (_session is null || !GoogleSignIn.IsThePersonsChoice(OpenedByAgent, tab))
+                return;
+            // Only the default profile's: that is where agents sign in, and an account chosen
+            // in another profile is signed in to in that profile alone.
+            if (tab.Profile.Length != 0)
+                return;
+            string site = GoogleSignIn.SiteOf(choice.Url);
+            if (site.Length == 0)
+                return;
+            try
+            {
+                if (_session.GoogleAccounts.Remember(site, choice.Email, DateTime.UtcNow))
+                    PushSettingsChanged();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                DebugLog.WriteAlways($"a Google account choice could not be remembered: {ex.Message}");
+            }
+        };
+        // A code the person applied at a checkout, for the price check's list of their codes.
+        tab.CodeApplied += (_, applied) => OnCodeApplied(tab, applied.Url, applied.Code);
         tab.PageRequest += (_, request) =>
         {
             if (PageServicesFor(tab) is { } services)
                 tab.PostToPage(InternalPages.Answer(request.Page, request.Json, services), request.Page);
         };
-        tab.DownloadStarted += (_, operation) =>
+        tab.DownloadStarted += (source, operation) =>
         {
             if (_session is null)
-                return;
-            var item = _session.Downloads.Track(operation);
-            ShowMessage($"Downloading {item.FileName}…");
-            if (Tabs is { } manager
-                && (manager.IsSetAside(tab) || Tab.OnlyOpenedForADownload(tab.Opener is not null, tab.Url, tab.Title)))
             {
-                // Its view stays alive, out of sight, until the download is done with.
-                var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                item.Changed += (_, _) =>
+                // Not listed here: the engine's own flyout shows it instead (a window still
+                // starting), rather than the file downloading with nothing saying so.
+                DebugLog.WriteAlways($"a download started before the window was ready ({tab.Id}): left to the engine");
+                return false;
+            }
+            var item = _session.Downloads.Track(operation);
+            // Listed now, whatever follows: a failure past here is written down, and the file stays
+            // ours rather than being shown by the engine's flyout as well.
+            try
+            {
+                item.TabId = tab.Id;
+                item.AgentKey = AgentServer.DownloadOwner(_openedByAgent, AgentOwnerKey, tab.DrivenWithin(AgentServer.DownloadDriverWindow, DateTime.UtcNow));
+                ShowMessage($"Downloading {item.FileName}…");
+                // After the engine's event has returned: the panel is a window, and showing one
+                // from inside a WebView2 handler is the kind of re-entry it throws on.
+                BeginInvoke(ShowNewDownload);
+                if (Tabs is { } manager
+                    && (manager.IsSetAside(tab) || Tab.OnlyOpenedForADownload(tab.Opener is not null, tab.Url, tab.Title)))
                 {
+                    // Its view stays alive, out of sight, until the download is done with.
+                    var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    item.Changed += (_, _) =>
+                    {
+                        if (!item.IsRunning)
+                            finished.TrySetResult();
+                    };
                     if (!item.IsRunning)
                         finished.TrySetResult();
+                    // After the engine's event has returned, not inside it.
+                    BeginInvoke(() => _ = manager.SetAsideAsync(tab, finished.Task));
+                }
+                item.Changed += (_, _) =>
+                {
+                    if (!item.IsRunning && !_closing)
+                        ShowMessage($"Downloaded {item.FileName}");
                 };
-                if (!item.IsRunning)
-                    finished.TrySetResult();
-                // After the engine's event has returned, not inside it.
-                BeginInvoke(() => _ = manager.SetAsideAsync(tab, finished.Task));
             }
-            item.Changed += (_, _) =>
+            catch (Exception ex)
             {
-                if (!item.IsRunning && !_closing)
-                    ShowMessage($"Downloaded {item.FileName}");
-            };
+                DebugLog.WriteAlways($"a download was listed but not all of it shown ({tab.Id}): {ex.GetType().Name}");
+            }
+            return true;
         };
         tab.FindStatusChanged += (_, _) =>
         {
             if (tab.IsCurrent)
                 _findBar.SetStatus(tab.FindActiveMatch, tab.FindMatchCount);
         };
-        // A video going fullscreen has to take the whole window, chrome included.
-        tab.FullScreenChanged += (_, on) =>
+        // A video going fullscreen has to take the whole window, chrome included. The verdict
+        // is taken here, when this tab's page asks, whichever tab is in front; what the window
+        // then does is worked out from the tab in front rather than from this one event. A
+        // page that left fullscreen while another tab was in front used to be ignored, and the
+        // window stayed without its tab strip and toolbar with nothing on screen to click to
+        // get out.
+        tab.FullScreenChanged += (_, _) =>
         {
-            if (tab.IsCurrent)
-                SetPageFullScreen(on);
+            JudgeFullScreen(tab);
+            SyncPageFullScreen();
         };
     }
 
@@ -1412,6 +3183,61 @@ public sealed class MainForm : Form
     }
 
     /// <summary>
+    /// Takes the verdict on a page's fullscreen, if it has not got one. Whether the window
+    /// is the one in use, and whether an agent has just acted in the page, are looked at
+    /// here, at the moment the page asks, and never again for the same request: see
+    /// <see cref="FullScreenPolicy"/>.
+    /// </summary>
+    private void JudgeFullScreen(Tab tab)
+    {
+        var before = tab.FullScreenVerdict;
+        bool agentActed = tab.AgentActedWithin(FullScreenPolicy.AgentQuiet);
+        tab.FullScreenVerdict = FullScreenPolicy.Judge(
+            before, tab.IsFullScreen, OpenedByAgent, agentActed, ReferenceEquals(ActiveForm, this));
+        // Said out loud in the person's own window: a refusal is otherwise a video button
+        // that silently does nothing. Not in an agent's window, which nobody is watching.
+        if (FullScreenPolicy.ShouldSayRefused(before, tab.FullScreenVerdict, OpenedByAgent) && tab.IsCurrent)
+            ShowMessage(agentActed
+                ? "Fullscreen held back: an agent is using this tab. Press the button again in a few seconds."
+                : "Fullscreen held back because this window was not in use. Press the button again.");
+    }
+
+    /// <summary>
+    /// Puts the window into or out of fullscreen to match the page in front. Called whenever
+    /// anything that could change the answer has: a page entering or leaving fullscreen, the
+    /// tab in front changing, a tab closing. Only for the page in front: another tab going
+    /// fullscreen behind it, or the tab in front being changed to one that is not, ends it.
+    /// </summary>
+    private void SyncPageFullScreen()
+    {
+        if (_closing)
+            return;
+        var tab = Tabs?.ActiveTab;
+        if (tab is not null)
+            JudgeFullScreen(tab);
+        SetPageFullScreen(tab is not null && FullScreenPolicy.Fills(tab.FullScreenVerdict, tab.IsFullScreen));
+    }
+
+    /// <summary>
+    /// Esc or F11 while a page has the window: the chrome comes back at once, and the page is
+    /// asked to leave its own fullscreen as well. The window does not wait for the page, which
+    /// is the point: the way out used to be the page's own, and a page that does not have the
+    /// keyboard, or does not answer, left nothing to click.
+    /// </summary>
+    internal void ExitPageFullScreen()
+    {
+        if (Tabs?.ActiveTab is { } tab)
+        {
+            // Held until the page has really left, so a page that ignores the request does
+            // not get the window back.
+            tab.FullScreenVerdict = FullScreenVerdict.Dismissed;
+            tab.ExitFullScreen();
+        }
+        // Dismissed above, so this brings the window back whatever the page says next.
+        SyncPageFullScreen();
+    }
+
+    /// <summary>
     /// Page-driven fullscreen (a video, almost always). The WebView only fills the host
     /// panel, so without stripping the chrome and the window border a "fullscreen" video
     /// would still sit inside the tab strip and toolbar.
@@ -1425,6 +3251,7 @@ public sealed class MainForm : Form
         {
             _preFullScreenState = WindowState;
             _preFullScreenBorder = FormBorderStyle;
+            _preFullScreenBounds = Bounds;
             _tabStrip.Visible = _toolbar.Visible = _statusStrip.Visible = _bookmarksBar.Visible = false;
             _findBar.Visible = false;
             FormBorderStyle = FormBorderStyle.None;
@@ -1436,6 +3263,15 @@ public sealed class MainForm : Form
         {
             FormBorderStyle = _preFullScreenBorder;
             WindowState = _preFullScreenState;
+            // Changing the border style makes the form keep its client area's size, which for a
+            // window that was not maximised changed the window itself, and the system then
+            // remembered that size as the one to come back to. Measured: with the title bar
+            // gone from the client area it is a different size each way round. Where a
+            // maximised window goes when it is un-maximised is the system's, and is right
+            // (see WM_WINDOWPOSCHANGED in WndProc). Going back to maximised needs no detour
+            // through Normal: measured, its client area returns to exactly the work area.
+            if (_preFullScreenState == FormWindowState.Normal)
+                Bounds = _preFullScreenBounds;
             _tabStrip.Visible = _toolbar.Visible = _statusStrip.Visible = true;
             _bookmarksBar.Visible = _settings.ShowBookmarksBar;
         }
@@ -1449,6 +3285,24 @@ public sealed class MainForm : Form
         tab.FocusPage();
     }
 
+    internal const string NotRespondingText = "This page is not responding. Gergur will reload it if it does not come back.";
+
+    // The tab the not-responding text was put up for, so it comes down when the person goes elsewhere.
+    private Tab? _notRespondingTab;
+
+    /// <summary>
+    /// What the status line becomes when a not-responding message is to come down: empty when it
+    /// still holds that message, and null (leave it) when anything else is there, a download or a
+    /// saved bookmark that arrived since, which is not ours to wipe.
+    /// </summary>
+    internal static string? StatusAfterNotResponding(string? current)
+        => current == NotRespondingText ? "" : null;
+
+    private void ClearNotResponding()
+    {
+        if (StatusAfterNotResponding(_messageLabel.Text) is { } cleared)
+            ShowMessage(cleared);
+    }
     // The tab whose address the address bar was last given, and the text it was given, so
     // typing can be told from focus: it is only kept for that tab, and only once changed.
     private Tab? _addressShownFor;
@@ -1481,6 +3335,20 @@ public sealed class MainForm : Form
     private void UpdateChrome(bool forceAddressBar = false)
     {
         var active = Tabs?.ActiveTab;
+        UpdateProfileChrome(active);
+        OnPriceTabShown(active);
+        if (_notRespondingTab is not null && _notRespondingTab != active)
+        {
+            _notRespondingTab = null;
+            ClearNotResponding();
+        }
+        // A page still being waited on, newly in front: switched back to, or torn off into this
+        // window while it was. The event that said so went to the window it was in then.
+        if (_notRespondingTab is null && active is { IsWaitingOnPage: true } waiting)
+        {
+            _notRespondingTab = waiting;
+            ShowMessage(NotRespondingText);
+        }
         // Skip the URL refresh only when the user is actively editing the address bar for
         // this tab, never when a tab close incidentally parked focus here (forceAddressBar).
         if (ShouldRefreshAddress(forceAddressBar, _addressBar.Focused,
@@ -1491,7 +3359,7 @@ public sealed class MainForm : Form
         _addressPill.Secure = active?.CommittedUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) == true;
         _backButton.Enabled = active?.CanGoBack ?? false;
         _forwardButton.Enabled = active?.CanGoForward ?? false;
-        bool bookmarked = active is not null && _session?.Bookmarks.Contains(active.Url) == true;
+        bool bookmarked = active is not null && _session?.Bookmarks.For(active.Profile).Contains(active.Url) == true;
         _bookmarkButton.Glyph = bookmarked ? Glyphs.StarFilled : Glyphs.StarOutline;
         _bookmarkButton.GlyphColor = bookmarked ? Theme.Accent : Theme.Text;
         Text = active is null || string.IsNullOrWhiteSpace(active.Title) ? "Gergur" : $"{active.Title} - Gergur";
@@ -1501,17 +3369,24 @@ public sealed class MainForm : Form
         _errorLabel.ToolTipText = errors == 0 ? "" : string.Join("\n", active!.RecentErrors.TakeLast(6)) + "\n\nClick to open DevTools";
 
         UpdateSleepLabel();
+        // The tab in front may have changed, or closed, and with it whether a page owns the window.
+        SyncPageFullScreen();
     }
 
     // ------------------------------------------------------------------ actions (shortcut router targets)
 
-    public async Task NewTabAsync(string? url = null)
+    /// <param name="profile">The browser profile it is in, the default one unless asked.</param>
+    public async Task NewTabAsync(string? url = null, string profile = "")
     {
         if (Tabs is null)
             return;
-        await Tabs.CreateTabAsync(url ?? HomePage.Url);
+        var creating = Tabs.CreateTabAsync(url ?? HomePage.Url, profile: profile);
+        // The new tab is the active one as soon as it exists, and its address bar is empty. Taking
+        // focus only once its view had been built (seconds, on a cold engine) sent the first
+        // keystrokes of a new tab nowhere.
         if (url is null)
             FocusAddressBar();
+        await creating;
     }
 
     public async Task CloseActiveTabAsync()
@@ -1612,8 +3487,9 @@ public sealed class MainForm : Form
     {
         if (Tabs is null)
             return;
+        ClaimForPerson();   // only a person opens a bookmark
         if (newTab)
-            await Tabs.CreateTabAsync(url, activate: false);
+            await Tabs.CreateTabAsync(url, activate: false, profile: _barProfile ?? "");
         else
             await NavigateActiveAsync(url);
     }
@@ -1637,68 +3513,47 @@ public sealed class MainForm : Form
     internal static void ApplyLiveSettings(AppSession session)
     {
         session.Blocker.Enabled = session.Settings.BlocklistEnabled;
+        session.Blocker.Relaxed = Blocking.RelaxedSites.Parse(session.Settings.RelaxedSites);
         foreach (var window in session.Windows)
         {
             window._addressBar.SearchUrlTemplate = session.Settings.SearchUrlTemplate;
             if (!window._isPageFullScreen)
                 window._bookmarksBar.Visible = session.Settings.ShowBookmarksBar;
-            if (window._lifecycle is { } lifecycle)
-            {
-                lifecycle.SuspendAfter = TimeSpan.FromMinutes(Math.Max(1, session.Settings.SuspendAfterMinutes));
-                lifecycle.DiscardAfter = TimeSpan.FromMinutes(Math.Max(2, session.Settings.DiscardAfterMinutes));
-            }
             // The page settings reach tabs already open, not only the next view built.
             // Each one catches its own failure, so nothing escapes the discard.
-            foreach (var tab in window.Tabs?.Tabs ?? [])
+            foreach (var tab in window.Tabs?.AllTabs ?? [])
                 _ = tab.ApplySettingsLiveAsync(session.Settings);
             window.UpdateStatus();
+            window.SyncPriceButton();
         }
     }
 
     /// <summary>
-    /// Modal, unlike history and downloads: settings are shared by every window, so
-    /// letting two of these disagree with each other would be asking for trouble.
-    /// What can be applied without a restart is applied here and now.
+    /// The settings page, gergur://settings: a page in a tab like History, rather than the
+    /// modal property grid it replaced. Each change is saved as it is made, what can apply
+    /// at once does, and the page says what is waiting for a restart and offers one.
     /// </summary>
-    public void OpenSettings()
+    public void OpenSettings() => _ = OpenOwnPageAsync(InternalPages.Page.Settings);
+
+    /// <summary>
+    /// The agents page, in one of the person's windows: from an agent's own window it would
+    /// open among the agent's tabs, and in a hidden one where nobody could see it.
+    /// </summary>
+    public void OpenAgentsPage()
     {
-        if (_session is null)
-            return;
-        using var dialog = new SettingsForm(_settings);
-        if (dialog.ShowDialog(this) != DialogResult.OK)
-            return;
-
-        ApplyLiveSettings(_session);
-
-        if (!dialog.Saved)
+        HookAgents();
+        var target = _openedByAgent && _session is { } session
+            ? AppSession.WindowToReturnTo(session.Windows, session.LastPersonsWindow, this,
+                w => w is { OpenedByAgent: false, IsDisposed: false }) ?? this
+            : this;
+        if (target != this)
         {
-            // Not "Settings saved", and no offer to restart: a restart reads the file, and
-            // the file has not got the change, so it would quietly undo what was just set.
-            // A box, as TogglePhoneBridge does for answers to a dialog: the status label
-            // clips, and the half that says what to do is the half that goes.
-            // Worded per case. A refused save never writes, so a restart setting will not
-            // happen; a failed write leaves the change in memory, where the next save that
-            // does succeed writes it out with everything else.
-            MessageBox.Show(this, dialog.WriteFailed
-                    ? WriteFailedText + "\n\nWhat applies without a restart is in force now, and the next save that succeeds writes it out. What needs a restart has not happened, and will only once a later save succeeds and Gergur restarts."
-                    : NotSavedText + "\n\nWhat applies without a restart is in force until Gergur closes. What needs a restart will not happen.",
-                "Gergur", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return;
+            target.HookAgents();
+            if (target.WindowState == FormWindowState.Minimized)
+                target.WindowState = FormWindowState.Normal;
+            target.Activate();
         }
-
-        if (dialog.ChangedRestartSettings.Count == 0)
-        {
-            ShowMessage("Settings saved.");
-            return;
-        }
-        string names = string.Join(", ", dialog.ChangedRestartSettings);
-        var answer = MessageBox.Show(this,
-            $"These take effect only when the engine restarts:\n\n{names}\n\nRestart Gergur now? Your tabs come back.",
-            "Gergur", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-        if (answer == DialogResult.Yes)
-            RestartForNewEngineFlags();
-        else
-            ShowMessage("Settings saved; engine changes apply on the next restart.");
+        _ = target.OpenOwnPageAsync(InternalPages.Page.Agents);
     }
 
     // ------------------------------------------------------------------ phone drop
@@ -1747,7 +3602,7 @@ public sealed class MainForm : Form
             _dropWindow.Activate();
             return;
         }
-        _dropWindow = new DropForm(_session.Drop, url => _ = NewTabAsync(url));
+        _dropWindow = new DropForm(_session.Drop, url => { ClaimForPerson(); _ = NewTabAsync(url); });
         _dropWindow.FormClosed += (_, _) => _dropWindow = null;
         _dropWindow.Show(this);
     }
@@ -1857,7 +3712,7 @@ public sealed class MainForm : Form
         }
         try
         {
-            bool added = _session.Bookmarks.Toggle(active.Url, active.Title);
+            bool added = _session.Bookmarks.For(active.Profile).Toggle(active.Url, active.Title);
             ShowMessage(added ? "Bookmarked." : "Bookmark removed.");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -1867,9 +3722,10 @@ public sealed class MainForm : Form
         UpdateChrome();
     }
 
-    // Once a run, across every window: the box says why and what to do, and saying it again
-    // at every click would be a box to dismiss each time.
-    private static bool _toldBookmarksUnreadable;
+    // Once a run for each file, across every window: the box says why and what to do, and
+    // saying it again at every click would be a box to dismiss each time. Per file, since each
+    // profile has its own list and a second broken one deserves its own box.
+    private static readonly HashSet<string> _toldBookmarksUnreadable = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Says a bookmark change was not saved. An unreadable bookmarks file gets a box the
@@ -1878,82 +3734,19 @@ public sealed class MainForm : Form
     /// </summary>
     private void SayBookmarkNotSaved(Exception ex, string whenLocked)
     {
-        if (ex is not BookmarkStore.UnreadableException)
+        if (ex is not BookmarkStore.UnreadableException unreadable)
         {
             ShowMessage(whenLocked);
             return;
         }
-        ShowMessage("Bookmarks are not being saved this run: bookmarks.json could not be read.");
-        if (_toldBookmarksUnreadable)
+        ShowMessage($"Bookmarks are not being saved this run: {unreadable.FileName} could not be read.");
+        if (!_toldBookmarksUnreadable.Add(unreadable.FileName))
             return;
-        _toldBookmarksUnreadable = true;
         MessageBox.Show(this, ex.Message, "Gergur", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         => _shortcuts.Handle(keyData) || base.ProcessCmdKey(ref msg, keyData);
-
-    // ------------------------------------------------------------------ minimize / lock
-
-    protected override void OnResize(EventArgs e)
-    {
-        base.OnResize(e);
-        bool minimized = WindowState == FormWindowState.Minimized;
-        if (minimized != _isMinimized)
-        {
-            _isMinimized = minimized;
-            UpdateBackgroundState();
-        }
-    }
-
-    private void OnSessionSwitch(object? sender, Microsoft.Win32.SessionSwitchEventArgs e)
-    {
-        if (e.Reason is Microsoft.Win32.SessionSwitchReason.SessionLock)
-            BeginInvoke(() => { _isLocked = true; UpdateBackgroundState(); });
-        else if (e.Reason is Microsoft.Win32.SessionSwitchReason.SessionUnlock)
-            BeginInvoke(() => { _isLocked = false; UpdateBackgroundState(); });
-    }
-
-    private void UpdateBackgroundState()
-    {
-        if (_closing || Tabs is null)
-            return;
-        bool backgrounded = _isMinimized || _isLocked;
-        if (backgrounded && _backgroundSinceUtc is null)
-        {
-            _backgroundSinceUtc = DateTime.UtcNow;
-            // Hide the active tab so the policy may freeze it too; audio keeps playing
-            // (audible tabs are exempt from suspension).
-            Tabs.ActiveTab?.Deactivate();
-        }
-        else if (!backgrounded && _backgroundSinceUtc is not null)
-        {
-            _backgroundSinceUtc = null;
-            if (Tabs.ActiveTab is { } active)
-                _ = ActivateTabAsync(active); // resumes a frozen page instantly
-        }
-    }
-
-    // ------------------------------------------------------------------ policy + status
-
-    private async Task RunLifecycleTickAsync(bool forceSuspend)
-    {
-        if (_lifecycle is null || Tabs is null || _lifecycleTickRunning || _closing)
-            return;
-        _lifecycleTickRunning = true;
-        try
-        {
-            await _lifecycle.TickAsync(Tabs.Tabs.Cast<ITabHandle>().ToList(), forceSuspend);
-        }
-        catch
-        {
-            // A failed pass is fine; the next timer tick tries again.
-        }
-        finally
-        {
-            _lifecycleTickRunning = false;
-        }
-    }
 
     private void UpdateStatus()
     {
@@ -2009,6 +3802,13 @@ public sealed class MainForm : Form
 
     private void ShowMessage(string text) => _messageLabel.Text = text;
 
+    /// <summary>A line in the status bar from outside the window. UI thread.</summary>
+    internal void ShowStatus(string text)
+    {
+        if (!IsDisposed)
+            ShowMessage(text);
+    }
+
     /// <summary>
     /// Saves the settings, or says in a box why they were not. A run that could not read
     /// settings.json at startup leaves that file alone rather than risk overwriting it, so
@@ -2024,7 +3824,10 @@ public sealed class MainForm : Form
         try
         {
             if (_settings.Save())
+            {
+                PushSettingsChanged();   // a settings page open beside the menu shows the change
                 return true;
+            }
             why = NotSavedText;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

@@ -343,13 +343,23 @@ internal static class DropPage
             .then(function (r) { return r.json(); })
             .then(render)
             .catch(function (err) {
-              var why = err.message || "offline";
-              say(why);
+              // Only a refusal of the key means pairing again. Anything else is the PC out
+              // of reach (asleep, Gergur closed, the phone off its Wi-Fi), and this page tries
+              // again every few seconds by itself: saying "reopen from the pairing link" then
+              // had the person pair again every time the connection dropped.
+              var unpaired = err.status === 403;
+              var why = unpaired ? "Not paired: this link's key was replaced"
+                : err.status ? (/^refused \(/.test(err.message) ? "Your PC answered with an error (" + err.status + ")" : err.message)
+                : "Can't reach your PC right now";
+              // With a list already shown the status line is all there is to read, so a key
+              // that was replaced says what to do there too.
+              say(unpaired ? why + ". Open the new pairing link from Gergur." : why, 3500);
               // The status line clears itself after a couple of seconds, and the list is
               // hidden until a render happens, so without this the first failed load
               // leaves a blank page with nothing on it at all.
               if (list.children.length === 0) {
-                empty.textContent = why + ". Reopen this page from the pairing link.";
+                empty.textContent = unpaired ? why + ". Open the new pairing link from Gergur."
+                  : why + ". Still trying: keep this page open, or open it again later. No need to pair again.";
                 empty.hidden = false;
               }
             });
@@ -361,7 +371,9 @@ internal static class DropPage
         function ok(r) {
           if (r.ok) return r;
           return r.json().catch(function () { return {}; }).then(function (body) {
-            throw new Error(body.error || ("refused (" + r.status + ")"));
+            var e = new Error(body.error || ("refused (" + r.status + ")"));
+            e.status = r.status;
+            throw e;
           });
         }
 

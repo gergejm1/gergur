@@ -33,6 +33,35 @@ public sealed class TabStripControl : Control
     public event EventHandler<Tab>? TabClicked;
     public event EventHandler<Tab>? TabCloseClicked;
     public event EventHandler? NewTabClicked;
+    /// <summary>Raised when a tab is right-clicked, with where on the screen, for its menu.</summary>
+    public event EventHandler<(Tab Tab, Point ScreenLocation)>? TabMenuRequested;
+    /// <summary>Raised when the new tab button is right-clicked, for the profiles to open one in.</summary>
+    public event EventHandler<Point>? NewTabMenuRequested;
+
+    /// <summary>The colour of a browser profile's tabs, by its id; null for the default profile, which is not marked.</summary>
+    [System.ComponentModel.Browsable(false)]
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public Func<string, Color?> ProfileColor { get; set; } = _ => null;
+
+    /// <summary>
+    /// The strip's own colours tinted for the browser profile of the tab in front: its
+    /// background, and the active tab's fill, which is the toolbar's. Null for the theme's.
+    /// </summary>
+    [System.ComponentModel.Browsable(false)]
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public (Color Strip, Color Active)? Tint
+    {
+        get => _tint;
+        set
+        {
+            if (_tint == value)
+                return;
+            _tint = value;
+            BackColor = value?.Strip ?? Theme.TabStripBg;
+            Invalidate();
+        }
+    }
+    private (Color Strip, Color Active)? _tint;
     /// <summary>Raised when a tab is dragged to a new position (fromIndex, toIndex).</summary>
     public event EventHandler<(int From, int To)>? TabReordered;
     /// <summary>Raised when a tab is dropped clear of the strip: it lands in whatever
@@ -43,6 +72,30 @@ public sealed class TabStripControl : Control
     public event EventHandler<Point>? TabDragMoved;
     /// <summary>Raised when any drag ends, so stale drop indicators can be cleared.</summary>
     public event EventHandler? TabDragEnded;
+
+    /// <summary>The window's own buttons, which this strip draws now that the system title bar is gone.</summary>
+    public event EventHandler? MinimizeClicked;
+    public event EventHandler? MaximizeClicked;
+    public event EventHandler? CloseWindowClicked;
+
+    private WindowButton _captionHover;
+    private WindowButton _captionPressed;
+    private bool _windowMaximized;
+
+    /// <summary>Whether the window is maximised, which decides if the middle button reads "maximise" or "restore".</summary>
+    [System.ComponentModel.Browsable(false)]
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public bool WindowMaximized
+    {
+        get => _windowMaximized;
+        set
+        {
+            if (_windowMaximized == value)
+                return;
+            _windowMaximized = value;
+            Invalidate();
+        }
+    }
 
     /// <summary>
     /// Asked, with a screen point, whether that point is over another window's tab strip.
@@ -59,6 +112,31 @@ public sealed class TabStripControl : Control
     public Func<Point, bool>? IsOverAnotherStrip { get; set; }
 
     private int _externalDropIndex = -1;
+
+    private bool _agentWindow;
+    private Font? _agentBadgeFont;
+
+    /// <summary>
+    /// Whether this strip is an agent's window, so every tab in it wears the AGENT pill. A
+    /// tab an agent opened in one of the person's windows wears it on its own
+    /// (<see cref="Tab.AgentName"/>).
+    /// </summary>
+    [System.ComponentModel.Browsable(false)]
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public bool AgentWindow
+    {
+        get => _agentWindow;
+        set
+        {
+            if (_agentWindow == value)
+                return;
+            _agentWindow = value;
+            Invalidate();
+        }
+    }
+
+    /// <summary>Whether a tab wears the AGENT pill: every tab of an agent's window, and any tab an agent opened.</summary>
+    internal static bool ShowsAgentBadge(bool agentWindow, string? agentName) => agentWindow || agentName != null;
 
     /// <summary>This strip in screen coordinates, for cross-window hit testing.</summary>
     public Rectangle ScreenBounds => RectangleToScreen(ClientRectangle);
@@ -93,6 +171,23 @@ public sealed class TabStripControl : Control
         BackColor = Theme.TabStripBg;
     }
 
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        _agentBadgeFont?.Dispose();   // in points, but made again so it follows the new scale
+        _agentBadgeFont = null;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _agentBadgeFont?.Dispose();
+            _agentBadgeFont = null;
+        }
+        base.Dispose(disposing);
+    }
+
     public void Bind(TabManager tabs)
     {
         _tabs = tabs;
@@ -105,7 +200,7 @@ public sealed class TabStripControl : Control
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
-        g.Clear(Theme.TabStripBg);
+        g.Clear(_tint?.Strip ?? Theme.TabStripBg);
         _tabRects.Clear();
         _closeRects.Clear();
 
@@ -117,7 +212,8 @@ public sealed class TabStripControl : Control
         int tabHeight = Height - y;
 
         int count = tabs?.Count ?? 0;
-        int available = Width - newTabSize - margin * 3;
+        // Stops short of the window buttons, and leaves a gap before them to take hold of.
+        int available = Width - newTabSize - margin * 3 - CaptionReserved();
         int tabWidth = count == 0 ? 0 : Math.Clamp(available / count, S(MinTabWidth), S(MaxTabWidth));
 
         int x = margin;
@@ -165,6 +261,117 @@ public sealed class TabStripControl : Control
             using var pen = new Pen(Theme.Accent, S(3));
             g.DrawLine(pen, barX, y, barX, y + tabHeight);
         }
+
+        DrawCaptionButtons(g);
+    }
+
+    private int CaptionReserved()
+        => CaptionButtons.Reserved(S(CaptionButtons.WidthAt96), S(CaptionButtons.GrabGapAt96));
+
+    private Rectangle[] CaptionLayout()
+        => CaptionButtons.Layout(Width, S(CaptionButtons.WidthAt96), S(CaptionButtons.HeightAt96));
+
+    private WindowButton CaptionAt(Point location) => CaptionButtons.HitTest(CaptionLayout(), location);
+
+    /// <summary>The close button's fill under the pointer: the red Windows uses for it, which is what a person expects there.</summary>
+    internal static readonly Color CaptionCloseHover = Color.FromArgb(232, 17, 35);
+    internal static readonly Color CaptionClosePressed = Color.FromArgb(241, 112, 122);
+
+    private void DrawCaptionButtons(Graphics g)
+    {
+        var rects = CaptionLayout();
+        WindowButton[] kinds = [WindowButton.Minimize, WindowButton.Maximize, WindowButton.Close];
+        var smoothing = g.SmoothingMode;
+        // Straight lines of one pixel: antialiased they land between pixels and go grey.
+        g.SmoothingMode = SmoothingMode.None;
+        for (int i = 0; i < kinds.Length; i++)
+        {
+            bool hover = _captionHover == kinds[i];
+            bool pressed = hover && _captionPressed == kinds[i];
+            if (hover)
+            {
+                Color fill = kinds[i] == WindowButton.Close
+                    ? (pressed ? CaptionClosePressed : CaptionCloseHover)
+                    : (pressed ? Theme.TabActive : Theme.TabHover);
+                using var brush = new SolidBrush(fill);
+                g.FillRectangle(brush, rects[i]);
+            }
+            DrawCaptionGlyph(g, kinds[i], rects[i], hover && kinds[i] == WindowButton.Close ? Color.White : Theme.Text);
+        }
+        g.SmoothingMode = smoothing;
+    }
+
+    private void DrawCaptionGlyph(Graphics g, WindowButton kind, Rectangle rect, Color color)
+    {
+        using var pen = new Pen(color, Math.Max(1f, S(1)));
+        int size = S(10);
+        int half = size / 2;
+        int cx = rect.Left + rect.Width / 2;
+        int cy = rect.Top + rect.Height / 2;
+        switch (kind)
+        {
+            case WindowButton.Minimize:
+                g.DrawLine(pen, cx - half, cy, cx + half, cy);
+                break;
+            case WindowButton.Maximize when !_windowMaximized:
+                g.DrawRectangle(pen, cx - half, cy - half, size, size);
+                break;
+            case WindowButton.Maximize:
+            {
+                // Two squares, the front one lower and to the left, with the back one showing
+                // only the two edges that stick out past it.
+                int side = size - S(2);
+                int lift = S(2);
+                var front = new Rectangle(cx - half, cy - half + lift, side, side);
+                var back = new Rectangle(front.Left + lift, front.Top - lift, side, side);
+                g.DrawRectangle(pen, front);
+                g.DrawLine(pen, back.Left, back.Top, back.Right, back.Top);
+                g.DrawLine(pen, back.Left, back.Top, back.Left, front.Top);
+                g.DrawLine(pen, back.Right, back.Top, back.Right, back.Bottom);
+                g.DrawLine(pen, front.Right, back.Bottom, back.Right, back.Bottom);
+                break;
+            }
+            case WindowButton.Close:
+                g.DrawLine(pen, cx - half, cy - half, cx + half, cy + half);
+                g.DrawLine(pen, cx + half, cy - half, cx - half, cy + half);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Whether this point is bare strip: not a tab, not the "+", not a window button.
+    /// Dragging it moves the window and double clicking it maximises, as the title bar did,
+    /// which is why the window asks. Anything that is clickable has to answer false, or the
+    /// click would start a window drag instead.
+    /// </summary>
+    internal bool IsCaptionArea(Point location)
+    {
+        if (!ClientRectangle.Contains(location))
+            return false;
+        if (_newTabRect.Contains(location))
+            return false;
+        if (HitTestTab(location) >= 0)
+            return false;
+        return CaptionAt(location) == WindowButton.None;
+    }
+
+    /// <summary>
+    /// Lets the window answer where the pointer is over the top edge or bare strip, which is
+    /// what makes them resize and drag. A child's own hit test would otherwise say "client"
+    /// for all of it and the window would never be asked.
+    /// </summary>
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WindowFrame.WM_NCHITTEST && FindForm() is MainForm form)
+        {
+            var inForm = form.PointToClient(WindowFrame.PointFrom(m.LParam));
+            if (form.FrameHit(WindowFrame.HTCLIENT, inForm) != WindowFrame.HTCLIENT)
+            {
+                m.Result = (IntPtr)WindowFrame.HTTRANSPARENT;
+                return;
+            }
+        }
+        base.WndProc(ref m);
     }
 
     /// <summary>
@@ -189,7 +396,7 @@ public sealed class TabStripControl : Control
             // Rounded at the top and square at the bottom edge, in the toolbar's colour, so
             // the tab and the toolbar under it are one surface.
             using var path = TopRounded(rect, S(9));
-            using var brush = new SolidBrush(Theme.TabActiveFill);
+            using var brush = new SolidBrush(_tint?.Active ?? Theme.TabActiveFill);
             g.FillPath(brush, path);
             // The crimson mark that says which tab this is, short and centred on the top.
             int markWidth = Math.Min(S(28), rect.Width / 3);
@@ -209,6 +416,16 @@ public sealed class TabStripControl : Control
         int iconSize = S(16);
         int textLeft = rect.Left + pad;
 
+        // A tab in a browser profile other than the default is underlined in its colour, so
+        // which account a page is signed in as shows at a glance.
+        if (ProfileColor(tab.Profile) is { } profileColor)
+        {
+            int bottom = isActive ? rect.Bottom - S(3) : rect.Bottom - S(6);
+            using var line = new SolidBrush(profileColor);
+            using var linePath = RoundedRect(Rectangle.FromLTRB(rect.Left + S(8), bottom, rect.Right - S(8), bottom + S(3)), S(1));
+            g.FillPath(line, linePath);
+        }
+
         if (tab.Favicon is { } favicon)
         {
             try
@@ -219,6 +436,24 @@ public sealed class TabStripControl : Control
                 textLeft = iconRect.Right + S(6);
             }
             catch { }
+        }
+
+        // AGENT, in white on the agent's blue, before the title: only where there is room
+        // for some of the title after it as well.
+        if (ShowsAgentBadge(_agentWindow, tab.AgentName) && rect.Width >= S(110))
+        {
+            _agentBadgeFont ??= new Font("Segoe UI", 7f, FontStyle.Bold);
+            const string badge = "AGENT";
+            var size = TextRenderer.MeasureText(g, badge, _agentBadgeFont, Size.Empty, TextFormatFlags.NoPadding);
+            int visible = isActive ? rect.Height : rect.Height - S(3);
+            int height = size.Height + S(2);
+            var badgeRect = new Rectangle(textLeft, rect.Top + (visible - height) / 2, size.Width + S(10), height);
+            using (var fill = new SolidBrush(Theme.Agent))
+            using (var path = RoundedRect(badgeRect, Math.Max(1, height / 2)))
+                g.FillPath(fill, path);
+            TextRenderer.DrawText(g, badge, _agentBadgeFont, badgeRect, Color.White,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+            textLeft = badgeRect.Right + S(6);
         }
 
         bool showClose = isActive || isHover || rect.Width > S(110);
@@ -348,6 +583,13 @@ public sealed class TabStripControl : Control
             }
         }
 
+        var caption = CaptionAt(e.Location);
+        if (caption != _captionHover)
+        {
+            _captionHover = caption;
+            Invalidate();
+        }
+
         int newHover = HitTestTab(e.Location);
         bool newHoverClose = newHover >= 0 && newHover < _closeRects.Count && _closeRects[newHover].Contains(e.Location);
         bool newHoverNewTab = _newTabRect.Contains(e.Location);
@@ -366,12 +608,22 @@ public sealed class TabStripControl : Control
         base.OnMouseLeave(e);
         _hoverIndex = -1;
         _hoverClose = _hoverNewTab = false;
+        _captionHover = WindowButton.None;
         Invalidate();
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+
+        // The window's buttons first, and whether or not there are tabs to bind to.
+        if (e.Button == MouseButtons.Left && CaptionAt(e.Location) is var button and not WindowButton.None)
+        {
+            _captionPressed = button;
+            Invalidate();
+            return;
+        }
+
         var tabs = _tabs?.Tabs;
         if (tabs is null)
             return;
@@ -379,6 +631,11 @@ public sealed class TabStripControl : Control
         if (e.Button == MouseButtons.Left && _newTabRect.Contains(e.Location))
         {
             NewTabClicked?.Invoke(this, EventArgs.Empty);
+            return;
+        }
+        if (e.Button == MouseButtons.Right && _newTabRect.Contains(e.Location))
+        {
+            NewTabMenuRequested?.Invoke(this, PointToScreen(e.Location));
             return;
         }
 
@@ -390,6 +647,11 @@ public sealed class TabStripControl : Control
         if (e.Button == MouseButtons.Middle)
         {
             TabCloseClicked?.Invoke(this, tab);
+            return;
+        }
+        if (e.Button == MouseButtons.Right)
+        {
+            TabMenuRequested?.Invoke(this, (tab, PointToScreen(e.Location)));
             return;
         }
         if (e.Button == MouseButtons.Left)
@@ -410,6 +672,32 @@ public sealed class TabStripControl : Control
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
+
+        // A button acts on release, over the one it went down on: pressing it and sliding
+        // off is how a click is taken back.
+        if (e.Button == MouseButtons.Left && _captionPressed != WindowButton.None)
+        {
+            var pressed = _captionPressed;
+            _captionPressed = WindowButton.None;
+            Invalidate();
+            if (CaptionAt(e.Location) == pressed)
+            {
+                switch (pressed)
+                {
+                    case WindowButton.Minimize:
+                        MinimizeClicked?.Invoke(this, EventArgs.Empty);
+                        break;
+                    case WindowButton.Maximize:
+                        MaximizeClicked?.Invoke(this, EventArgs.Empty);
+                        break;
+                    case WindowButton.Close:
+                        CloseWindowClicked?.Invoke(this, EventArgs.Empty);
+                        break;
+                }
+            }
+            return;
+        }
+
         var tabs = _tabs?.Tabs;
         try
         {

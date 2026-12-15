@@ -30,6 +30,13 @@ public sealed class BookmarkStore
     /// <summary>Whether the file was there and could not be read, so the list is not theirs.</summary>
     public bool Unreadable => _unreadable;
 
+    /// <summary>
+    /// The file's name, for anything that says it could not be read: each profile has its own
+    /// (<see cref="ProfileBookmarks"/>), and naming the default's for a profile's would have the
+    /// person rename the healthy one.
+    /// </summary>
+    public string FileName => Path.GetFileName(_path);
+
     /// <summary>What to do about it, for anywhere that says so.</summary>
     public const string WhatToDo = @"It is in %LOCALAPPDATA%\Gergur. If another program has it open, close that program and restart Gergur. "
         + "If it is damaged, rename it and restart Gergur to start a new list; the renamed copy keeps your old bookmarks.";
@@ -39,9 +46,13 @@ public sealed class BookmarkStore
     /// An IOException, so every place that already says "could not be saved" catches it,
     /// with a message that says why and what to do.
     /// </summary>
-    public sealed class UnreadableException() : IOException(
-        "Bookmarks are not being saved: bookmarks.json could not be read when Gergur started, and saving now would replace it. "
-        + WhatToDo);
+    public sealed class UnreadableException(string fileName) : IOException(
+        $"Bookmarks are not being saved: {fileName} could not be read when Gergur started, and saving now would replace it. "
+        + WhatToDo.Replace("rename it", $"rename {fileName}"))
+    {
+        /// <summary>The file that could not be read.</summary>
+        public string FileName { get; } = fileName;
+    }
 
     public IReadOnlyList<Bookmark> Items => _items;
 
@@ -125,7 +136,7 @@ public sealed class BookmarkStore
         }
         catch (Exception ex)
         {
-            DebugLog.WriteAlways($"bookmarks.json could not be read, so bookmark changes are not saved this run: {ex.Message}");
+            DebugLog.WriteAlways($"{Path.GetFileName(path)} could not be read, so bookmark changes are not saved this run: {ex.Message}");
             return ([], true);
         }
     }
@@ -140,7 +151,7 @@ public sealed class BookmarkStore
     private void Commit(Action change)
     {
         if (_unreadable)
-            throw new UnreadableException();
+            throw new UnreadableException(FileName);
         var before = _items.ToList();
         change();
         try

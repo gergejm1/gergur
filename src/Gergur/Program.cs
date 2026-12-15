@@ -29,7 +29,16 @@ internal static class Program
             Thread.Sleep(3000); // grace for the shared browser process to exit
         }
 
-        using var mutex = new Mutex(initiallyOwned: true, @"Local\Gergur.SingleInstance", out bool isFirstInstance);
+        using var mutex = new Mutex(initiallyOwned: true, @"Local\Gergur.SingleInstance" + Settings.InstanceSuffix, out bool isFirstInstance);
+        // "Gergur.exe --quit" quits the running one the way a restart should: every window saved
+        // once, then closed. Exit code 0 when it was handed over (the quit itself follows), 1 when
+        // none is running or it could not be told, so a script can tell.
+        if (argList.Contains(SingleInstance.QuitMessage))
+        {
+            if (isFirstInstance || !SingleInstance.ForwardUrl(SingleInstance.QuitMessage))
+                Environment.ExitCode = 1;
+            return;
+        }
         if (!isFirstInstance)
         {
             // Already running. As the default browser this is the common case: Windows
@@ -52,8 +61,9 @@ internal static class Program
         var context = new ApplicationContext();
         MainForm.LastWindowClosed += (_, _) => context.ExitThread();
         new MainForm(argList.FirstOrDefault(a => !a.StartsWith('-'))).Show();
-        SingleInstance.StartListener(MainForm.OpenExternalUrl);
+        SingleInstance.StartListener(MainForm.OnInstanceMessage);
         Application.Run(context);
+        App.AppSession.Current?.StopSongCatalog();
     }
 
     private static void FocusRunningInstance()

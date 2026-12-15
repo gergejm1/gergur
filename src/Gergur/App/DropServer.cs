@@ -340,6 +340,7 @@ public sealed class DropServer
         try
         {
             timeout = LinkedTimeout(_cts);
+            exchange.Deadline = timeout;
             // These bound blocking socket calls only, and every path here is async, so
             // they are a backstop for nothing in practice. Left set because they cost
             // nothing and a future synchronous call would otherwise have no bound at all.
@@ -538,6 +539,12 @@ public sealed class DropServer
     internal sealed class Exchange
     {
         /// <summary>
+        /// The request's total deadline, so a file being sent can lift it: a body is bounded
+        /// by its stall timer instead (see <see cref="CopyWithStallTimeoutAsync"/>).
+        /// </summary>
+        public CancellationTokenSource? Deadline;
+
+        /// <summary>
         /// Whether the route read the body the request declared. A body left unread is
         /// what turns a close into a reset, and draining when there is nothing to drain
         /// costs a connection slot the full drain deadline for no reason.
@@ -730,7 +737,7 @@ public sealed class DropServer
                     if (_store.Find(id) is { IsFile: true } item
                         && _store.PathFor(item) is { } path && File.Exists(path))
                     {
-                        await SendFile(path, item.Text);
+                        await SendFile(path, item.Text, request.Range);
                         return;
                     }
                 }
@@ -746,14 +753,19 @@ public sealed class DropServer
         Task Respond(int status, string contentType, byte[] body)
             => WriteAsync(stream, exchange, status, contentType, body, ct, StallTimeout);
 
-        async Task SendFile(string path, string downloadName)
+        async Task SendFile(string path, string downloadName, string? range)
         {
             // Opened before the flag is set, because opening is what fails when a scanner
             // or a backup is holding the file, and nothing has gone out at that point:
             // this request can still be answered with an error.
             using var file = File.OpenRead(path);
             exchange.Responded = true;
-            await WriteFileAsync(stream, file, downloadName, StallTimeout, ct);
+            // A 214 MB video sent whole needs a sustained 2.9 Mbps to beat the ten minute
+            // total, and a phone at the far end of the house, or a player holding the
+            // request open while it plays, does not keep that. What deserves cutting off is
+            // a send that has stalled, which the copy's own timer does chunk by chunk.
+            exchange.Deadline?.CancelAfter(Timeout.InfiniteTimeSpan);
+            await WriteFileAsync(stream, file, downloadName, range, StallTimeout, ct);
         }
     }
 
@@ -766,7 +778,11 @@ public sealed class DropServer
     /// <param name="Host">The Host header as sent, port and all, or empty.</param>
     internal sealed record DropRequest(
         string Method, string Path, Dictionary<string, string> Query, long ContentLength,
-        string RawQuery, string Host);
+        string RawQuery, string Host)
+    {
+        /// <summary>The Range header as sent, or null (none, or more than one).</summary>
+        public string? Range { get; init; }
+    }
 
     /// <summary>Why a request was rejected before it reached a route.</summary>
     internal enum HeadError { None, Malformed, Incomplete, BadLength, Unsupported }
@@ -832,11 +848,18 @@ public sealed class DropServer
         long length = 0;
         int seenLength = 0;
         string host = "";
+        string? range = null;
+        int seenRange = 0;
         foreach (var line in lines.Skip(1))
         {
             if (line.StartsWith("Host:", StringComparison.OrdinalIgnoreCase))
             {
                 host = line["Host:".Length..].Trim();
+            }
+            else if (line.StartsWith("Range:", StringComparison.OrdinalIgnoreCase))
+            {
+                seenRange++;
+                range = line["Range:".Length..].Trim();
             }
             else if (line.StartsWith("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase))
             {
@@ -859,7 +882,8 @@ public sealed class DropServer
         if (seenLength > 1)
             return (null, HeadError.BadLength, body); // conflicting lengths: refuse
 
-        return (new DropRequest(start[0].ToUpperInvariant(), path, query, length, rawQuery, host),
+        // Two Range headers say nothing for sure: the whole file, as if there were none.
+        return (new DropRequest(start[0].ToUpperInvariant(), path, query, length, rawQuery, host) { Range = seenRange == 1 ? range : null },
                 HeadError.None, body);
     }
 
@@ -1217,14 +1241,16 @@ public sealed class DropServer
     /// chunk gets its own window and finishing one earns the next.
     /// </summary>
     private static async Task CopyWithStallTimeoutAsync(
-        Stream file, Stream stream, TimeSpan stallAfter, CancellationToken ct)
+        Stream file, Stream stream, TimeSpan stallAfter, CancellationToken ct, long limit = long.MaxValue)
     {
         var chunk = new byte[CopyChunkBytes];
-        while (true)
+        long remaining = limit;
+        while (remaining > 0)
         {
-            int read = await file.ReadAsync(chunk, ct);
+            int read = await file.ReadAsync(chunk.AsMemory(0, (int)Math.Min(chunk.Length, remaining)), ct);
             if (read == 0)
                 return;
+            remaining -= read;
 
             using var stall = CancellationTokenSource.CreateLinkedTokenSource(ct);
             stall.CancelAfter(stallAfter);
@@ -1238,19 +1264,109 @@ public sealed class DropServer
     /// been promised that many bytes. Opening it is also the step that fails when the
     /// file is locked, and the caller needs that to happen before it commits to a reply.
     /// </param>
-    private static async Task WriteFileAsync(
-        Stream stream, FileStream file, string downloadName, TimeSpan stallAfter, CancellationToken ct)
+    /// <param name="range">
+    /// The request's Range header. An iPhone asks for a video a part at a time, and plays or
+    /// previews nothing from a server that answers each part with the whole file: an MP4 sent
+    /// from the PC "would not load" on the phone (2026-11-15) while the same file downloaded
+    /// whole in half a second here. One range is answered with 206; several, or a malformed
+    /// one, with the whole file, which the standard allows.
+    /// </param>
+    internal static async Task WriteFileAsync(
+        Stream stream, FileStream file, string downloadName, string? range, TimeSpan stallAfter, CancellationToken ct)
     {
         // Strip anything that could break out of the header value or forge a new one.
         string safe = new string(downloadName
             .Where(c => c is not ('"' or '\r' or '\n' or '\0') && !char.IsControl(c))
             .ToArray());
+        long length = file.Length;
+        var span = ByteRange(range, length);
+        if (span is { Unsatisfiable: true })
+        {
+            await WriteBoundedAsync(stream, Encoding.UTF8.GetBytes(
+                "HTTP/1.1 416 Range Not Satisfiable\r\n"
+                + $"Content-Range: bytes */{length}\r\nAccept-Ranges: bytes\r\nContent-Length: 0\r\n"
+                + "Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"), stallAfter, ct);
+            return;
+        }
+        long start = span?.Start ?? 0;
+        long count = span is { } part ? part.End - part.Start + 1 : length;
         var head = Encoding.UTF8.GetBytes(
-            $"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+            $"HTTP/1.1 {(span is null ? "200 OK" : "206 Partial Content")}\r\n"
+            + $"Content-Type: {MediaTypeFor(safe)}\r\n"
             + $"Content-Disposition: attachment; filename=\"{safe}\"\r\n"
-            + $"Content-Length: {file.Length}\r\nReferrer-Policy: no-referrer\r\n"
+            + "Accept-Ranges: bytes\r\n"
+            + (span is { } shown ? $"Content-Range: bytes {shown.Start}-{shown.End}/{length}\r\n" : "")
+            + $"Content-Length: {count}\r\nReferrer-Policy: no-referrer\r\n"
             + "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n");
         await WriteBoundedAsync(stream, head, stallAfter, ct);
-        await CopyWithStallTimeoutAsync(file, stream, stallAfter, ct);
+        if (start > 0)
+            file.Seek(start, SeekOrigin.Begin);
+        await CopyWithStallTimeoutAsync(file, stream, stallAfter, ct, count);
     }
+
+    /// <summary>One byte range of a file: <see cref="Start"/> to <see cref="End"/>, both included.</summary>
+    internal readonly record struct ByteSpan(long Start, long End, bool Unsatisfiable);
+
+    /// <summary>
+    /// A single "bytes=" range against a file of <paramref name="length"/> bytes: "a-b", "a-"
+    /// or the last n bytes "-n", the end cut to the file. Null for none, several, or one that
+    /// does not parse (the whole file is then sent); unsatisfiable when it starts past the end.
+    /// </summary>
+    internal static ByteSpan? ByteRange(string? header, long length)
+    {
+        if (header is null)
+            return null;
+        string h = header.Trim();
+        if (!h.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
+            return null;
+        string spec = h["bytes=".Length..].Trim();
+        int dash = spec.IndexOf('-');
+        if (spec.Contains(',') || dash < 0)
+            return null;
+        var digits = System.Globalization.NumberStyles.None;
+        var invariant = System.Globalization.CultureInfo.InvariantCulture;
+        string first = spec[..dash].Trim(), last = spec[(dash + 1)..].Trim();
+        if (first.Length == 0)
+        {
+            // The last n bytes.
+            if (!long.TryParse(last, digits, invariant, out long n))
+                return null;
+            if (n == 0 || length == 0)
+                return new ByteSpan(0, 0, Unsatisfiable: true);
+            return new ByteSpan(Math.Max(0, length - n), length - 1, false);
+        }
+        if (!long.TryParse(first, digits, invariant, out long start))
+            return null;
+        long end = length - 1;
+        if (last.Length > 0 && (!long.TryParse(last, digits, invariant, out end) || end < start))
+            return null;
+        if (start >= length)
+            return new ByteSpan(0, 0, Unsatisfiable: true);
+        return new ByteSpan(start, Math.Min(end, length - 1), false);
+    }
+
+    /// <summary>
+    /// The media type to send a file as, by its name, so the phone knows a video for one; a
+    /// type it is not told is a file to save and nothing more. Anything unlisted stays
+    /// application/octet-stream.
+    /// </summary>
+    internal static string MediaTypeFor(string name)
+        => Path.GetExtension(name).ToLowerInvariant() switch
+        {
+            ".mp4" or ".m4v" => "video/mp4",
+            ".mov" => "video/quicktime",
+            ".webm" => "video/webm",
+            ".3gp" => "video/3gpp",
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".png" => "image/png",
+            ".gif" => "image/gif",
+            ".webp" => "image/webp",
+            ".heic" => "image/heic",
+            ".mp3" => "audio/mpeg",
+            ".m4a" => "audio/mp4",
+            ".wav" => "audio/wav",
+            ".pdf" => "application/pdf",
+            ".txt" => "text/plain; charset=utf-8",
+            _ => "application/octet-stream",
+        };
 }

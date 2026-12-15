@@ -9,9 +9,9 @@ namespace Gergur.Tabs;
 /// <summary>
 /// One tab. Owns either a live WebView2 control or, when discarded, only its
 /// url/title/favicon. All WebView2 access funnels through this class: raw API
-/// calls silently resume suspended tabs and would defeat the lifecycle policy.
+/// calls silently resume suspended tabs and would wake a tab that is meant to be left alone.
 /// </summary>
-public sealed class Tab : ITabHandle, IDisposable
+public sealed class Tab : ITabHandle, IDisposable, Music.IHearingTab
 {
     private TabManager _owner; // reassigned when the tab is torn off into another window
     private WebView2? _webView;
@@ -29,6 +29,12 @@ public sealed class Tab : ITabHandle, IDisposable
     /// with the tab wherever it goes, for as long as the browser is running.
     /// </summary>
     public string Id { get; } = "t" + Interlocked.Increment(ref _nextId);
+
+    /// <summary>
+    /// The agent that opened this tab, for the badge on the tab strip, or null for a tab of
+    /// the person's. Cleared when the person takes it over by going somewhere in it.
+    /// </summary>
+    internal string? AgentName { get; set; }
 
     public TabState State
     {
@@ -60,7 +66,13 @@ public sealed class Tab : ITabHandle, IDisposable
     /// </summary>
     public bool HasRendered { get; private set; }
     public DateTime LastActiveUtc { get; private set; } = DateTime.UtcNow;
-    public string Url { get; private set; } = "about:blank";
+    /// <summary>
+    /// The address, never with Glitch Deals' token: its full search page is opened with the
+    /// token in the fragment, and everything that keeps or reports an address (the saved
+    /// session, reopen closed tab, /tabs, the history) reads it from here.
+    /// </summary>
+    public string Url { get => _url; private set => _url = Shopping.GlitchDeals.WithoutToken(value); }
+    private string _url = "about:blank";
     public string Title { get; private set; } = "New tab";
     public Image? Favicon { get; private set; }
 
@@ -110,16 +122,17 @@ public sealed class Tab : ITabHandle, IDisposable
     /// <summary>Accelerator keys pressed while the page has focus, forwarded for the shortcut router.</summary>
     public event KeyEventHandler? WebViewKeyDown;
 
-    internal Tab(TabManager owner)
+    internal Tab(TabManager owner, string profile = "")
     {
         _owner = owner;
+        Profile = profile;
     }
 
     internal Tab(TabManager owner, TabSnapshot snapshot)
-        : this(owner)
+        : this(owner, snapshot.Profile)
     {
         Url = snapshot.Url;
-        _committedSource = snapshot.Url;
+        _committedSource = Url;   // the address without a Glitch Deals token, as Url holds it
         Title = snapshot.Title;
     }
 
@@ -129,6 +142,17 @@ public sealed class Tab : ITabHandle, IDisposable
     /// Use <see cref="HasView"/> there.
     /// </summary>
     internal CoreWebView2? Core => _webView?.CoreWebView2;
+
+    /// <summary>
+    /// The browser profile this tab is in (<see cref="Data.ProfileStore"/>): its cookies,
+    /// sign-ins and saved passwords are that profile's. The empty string is the default
+    /// profile. Fixed for the tab's life: a view cannot change profile, so moving a page to
+    /// another profile is a new tab there. Safe from any thread.
+    /// </summary>
+    public string Profile { get; }
+
+    /// <summary>The engine's name for this tab's profile, read when its view was built. Null before that.</summary>
+    private string? _engineProfileName;
 
     /// <summary>
     /// Whether this tab has a page view, answered without touching WebView2, so it is safe
@@ -141,7 +165,17 @@ public sealed class Tab : ITabHandle, IDisposable
     /// </summary>
     public bool HasView => _webView is not null;
 
+    /// <summary>
+    /// Gives the page the keyboard focus, as a click on it would. Only for
+    /// <see cref="AccountPick"/>: the engine shows its saved-account list to a focused page
+    /// alone. UI thread.
+    /// </summary>
+    internal void FocusView() => _webView?.Focus();
+
     public bool IsCurrent => _owner.ActiveTab == this;
+
+    /// <summary>Taken off the tab strip by the person and still playing; see <see cref="TabManager.TuckAwayAsync"/>.</summary>
+    internal bool TuckedAway { get; set; }
 
     public bool IsPlayingAudio
     {
@@ -150,6 +184,207 @@ public sealed class Tab : ITabHandle, IDisposable
             try { return Core?.IsDocumentPlayingAudio ?? false; }
             catch { return false; }
         }
+    }
+
+    /// <summary>When this tab last began making sound. For <see cref="NowPlaying"/>.</summary>
+    internal DateTime? SoundStartedUtc { get; private set; }
+
+    /// <summary>When this tab was last heard: the moment its sound began or stopped.</summary>
+    internal DateTime? SoundLastHeardUtc { get; private set; }
+
+    /// <summary>The site this tab was on when its sound last began.</summary>
+    internal string? SoundHost { get; private set; }
+
+    private void OnPlayingAudioChanged(object? sender, object e)
+    {
+        var now = DateTime.UtcNow;
+        if (IsPlayingAudio)
+        {
+            SoundStartedUtc = now;
+            SoundHost = NowPlaying.HostOf(CommittedUrl);
+        }
+        SoundLastHeardUtc = now;
+        if (IsPlayingAudio)
+            ConsiderPlayingBehind();
+        else
+            StayUpForAWhile();   // between two songs, or paused: the next one may start any moment
+        RaiseUpdated();   // the strip's note
+    }
+
+    /// <summary>
+    /// How long a tab not in front stays up after its sound stopped or one of its media buttons
+    /// was pressed. Longer than the silence between two songs.
+    /// </summary>
+    internal static readonly TimeSpan PlayingBehindGrace = TimeSpan.FromSeconds(60);
+
+    private bool _playsBehind;
+    private DateTime _upUntilUtc;
+
+    /// <summary>
+    /// Whether a tab not in front keeps its page up, out of sight, instead of being hidden.
+    /// A page told it is hidden does not get on with its music: YouTube's player then takes no
+    /// new playlist from the page when a song changes, hides its Next button, drops its
+    /// handlers, and when that song ends plays whatever it last suggested, off the list
+    /// (measured signed out, the same five endings: in front 5 of 5 stayed on the queue, hidden
+    /// it left the playlist at the second). So not hidden while it is heard, for
+    /// <see cref="PlayingBehindGrace"/> after, and always when it was hidden from the strip on
+    /// purpose, where its controls are all the person has.
+    /// </summary>
+    internal static bool StaysUpBehind(bool tuckedAway, bool playing, DateTime now, DateTime upUntil) =>
+        tuckedAway || playing || now < upUntil;
+
+    /// <summary>Puts this tab's view where <see cref="StaysUpBehind"/> says, if it is not in front. UI thread.</summary>
+    private void ConsiderPlayingBehind()
+    {
+        if (_disposed || _webView is not { } view || State != TabState.Hidden)
+            return;
+        bool up = StaysUpBehind(TuckedAway, IsPlayingAudio, DateTime.UtcNow, _upUntilUtc);
+        if (up == _playsBehind)
+            return;
+        _playsBehind = up;
+        if (up)
+        {
+            PlaceBehind(view);
+        }
+        else
+        {
+            view.Visible = false;
+            PlaceInPageArea(view);
+        }
+    }
+
+    /// <summary>
+    /// Up, and out of the way. Beside the window's page area, so nothing can show through when
+    /// no page covers it: a child window outside its parent is clipped. At full size: the page
+    /// lays itself out as it would in front. A docked view that was never shown has no size.
+    /// Off the Tab key's round, which only passes over hidden controls by itself: the person's
+    /// keys must not land in a page they cannot see.
+    /// </summary>
+    internal static void PlaceBehind(Control view)
+    {
+        var size = view.Parent is { ClientSize: { Width: > 0, Height: > 0 } area } ? area : view.Size;
+        view.TabStop = false;
+        view.Dock = DockStyle.None;
+        view.Bounds = new Rectangle(-size.Width - 64, 0, size.Width, size.Height);
+        view.Visible = true;
+    }
+
+    /// <summary>Back where a tab's view lives, whether or not it was behind.</summary>
+    internal static void PlaceInPageArea(Control view)
+    {
+        view.Dock = DockStyle.Fill;
+        view.TabStop = true;
+    }
+
+    /// <summary>Keeps this tab up for <see cref="PlayingBehindGrace"/> from now, then looks again. UI thread.</summary>
+    private void StayUpForAWhile()
+    {
+        _upUntilUtc = DateTime.UtcNow + PlayingBehindGrace;
+        ConsiderPlayingBehind();
+        if (!_lookingAgain)
+            _ = LookAgainAfterGraceAsync();
+    }
+
+    private bool _lookingAgain;
+
+    /// <summary>One at a time, however often the sound comes and goes: it waits out the latest grace.</summary>
+    private async Task LookAgainAfterGraceAsync()
+    {
+        _lookingAgain = true;
+        try
+        {
+            for (var left = _upUntilUtc - DateTime.UtcNow; !_disposed && left > TimeSpan.Zero; left = _upUntilUtc - DateTime.UtcNow)
+                await Task.Delay(left + TimeSpan.FromSeconds(1));
+            ConsiderPlayingBehind();
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write($"a tab playing behind could not be looked at again: {ex.Message}");
+        }
+        finally
+        {
+            _lookingAgain = false;
+        }
+    }
+
+    /// <summary>
+    /// What this tab's music is doing, asked of the page and then of the frames it holds
+    /// (a player embedded from another site), and the frame that answered, null for the page
+    /// itself. Null when nothing in it has media, or the tab has no live page; never wakes a
+    /// parked tab, and never asks one of the browser's own pages. UI thread.
+    /// </summary>
+    internal async Task<(MediaState State, CoreWebView2Frame? Frame)?> ReadMediaAsync(TimeSpan budget)
+    {
+        if (Core is not { } core || RefusalFor(Url, _navigationUnderWay?.Uri, CommittedUrl) is not null)
+            return null;
+        var (json, inTime) = await WithBudget(core.ExecuteScriptAsync(MediaControl.ReadScript), budget, "null");
+        if (inTime && MediaControl.Parse(json) is { HasMedia: true } own)
+            return (own, null);
+        IReadOnlyList<(CoreWebView2Frame Frame, string Result)> frames;
+        try
+        {
+            frames = await ReadFramesAsync(MediaControl.ReadScript, budget);
+        }
+        catch (InternalPages.OwnPageRefusedException)
+        {
+            return null;   // went to one of the browser's own pages meanwhile
+        }
+        foreach (var (frame, answer) in frames)
+        {
+            if (MediaControl.Parse(answer) is { HasMedia: true } framed)
+                return (framed, frame);
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Runs one of the song recognizer's scripts (<see cref="Music.SongPage"/>) in this tab's
+    /// page and answers what it said, or null when it said nothing in time. The page itself
+    /// only: a player in another site's frame is not listened to. Never wakes the tab, and
+    /// never runs in one of the browser's own pages. UI thread.
+    /// </summary>
+    internal async Task<string?> HearAsync(string js, TimeSpan budget)
+    {
+        if (Core is not { } core || RefusalFor(Url, _navigationUnderWay?.Uri, CommittedUrl) is not null)
+            return null;
+        var (json, inTime) = await WithBudget(core.ExecuteScriptAsync(js), budget, "null");
+        return inTime ? json : null;
+    }
+
+    string Music.IHearingTab.Url => Url;
+    bool Music.IHearingTab.IsPlayingAudio => IsPlayingAudio;
+    DateTime? Music.IHearingTab.SoundStartedUtc => SoundStartedUtc;
+    Task<string?> Music.IHearingTab.HearAsync(string js, TimeSpan budget) => HearAsync(js, budget);
+
+    /// <summary>
+    /// Presses play, pause, next or previous for this tab's music, where
+    /// <see cref="ReadMediaAsync"/> found it. Answers what was done, or "none". UI thread.
+    /// </summary>
+    internal async Task<string> RunMediaAsync(MediaAction action, TimeSpan budget)
+    {
+        if (await ReadMediaAsync(budget) is not { } found || Core is not { } core)
+            return "none";
+        StayUpForAWhile();   // a song loading in a hidden page is what goes wrong
+        string js = MediaControl.CommandScript(action);
+        if (found.Frame is { } frame)
+            return MediaControl.Done((await ReadFrameScriptAsync(frame, js, budget)).Result);
+        var (json, inTime) = await WithBudget(core.ExecuteScriptAsync(js), budget, "null");
+        return inTime ? MediaControl.Done(json) : "none";
+    }
+
+    /// <summary>
+    /// Sets how loud this tab's music plays, where <see cref="ReadMediaAsync"/> found it. Answers
+    /// "volume", or "none" when there is nothing to set. UI thread.
+    /// </summary>
+    internal async Task<string> SetMediaVolumeAsync(double level, TimeSpan budget)
+    {
+        if (await ReadMediaAsync(budget) is not { } found || Core is not { } core)
+            return "none";
+        string js = MediaControl.VolumeScript(level);
+        if (found.Frame is { } frame)
+            return MediaControl.Done((await ReadFrameScriptAsync(frame, js, budget)).Result);
+        var (json, inTime) = await WithBudget(core.ExecuteScriptAsync(js), budget, "null");
+        return inTime ? MediaControl.Done(json) : "none";
     }
 
     public bool CanGoBack
@@ -284,7 +519,7 @@ public sealed class Tab : ITabHandle, IDisposable
 
             // Whatever the failed build left goes now, not on the next attempt. A view
             // assigned before the fault is live, parented and backed by a renderer while
-            // the tab still calls itself Discarded, so the lifecycle manager can never
+            // the tab still calls itself Discarded, so nothing else can ever
             // reclaim it, and for a background tab nobody reads again there is no next
             // attempt to clear it up.
             DropView();
@@ -331,7 +566,7 @@ public sealed class Tab : ITabHandle, IDisposable
     private async Task CreateWebViewAsync(bool navigateToStoredUrl)
     {
         DebugLog.Write($"CreateWebView url={Url} navigate={navigateToStoredUrl}");
-        var webView = await _owner.Env.CreateWebViewAsync(_owner.Host, visible: false);
+        var webView = await _owner.Env.CreateWebViewAsync(_owner.Host, visible: false, agentWindow: _owner.IsAgentWindow(), profile: Profile);
 
         // Closed while the engine was starting, which on a cold start is seconds. Without
         // this the view arrives after nobody is left to own it and stays parented and
@@ -353,35 +588,66 @@ public sealed class Tab : ITabHandle, IDisposable
 
         _webView = webView;
         var core = webView.CoreWebView2;
+        // Before anything is navigated, so a muted tab, or one in a hidden agent window, never
+        // makes a sound.
+        _silencedByWindow = _owner.IsHiddenWindow();
+        if (EngineIsToldMuted)
+            core.IsMuted = true;
 
         core.DocumentTitleChanged += OnDocumentTitleChanged;
         core.SourceChanged += OnSourceChanged;
+        core.ContentLoading += OnContentLoading;
         core.HistoryChanged += OnHistoryChanged;
         core.FaviconChanged += OnFaviconChanged;
         core.NavigationStarting += OnNavigationStarting;
         core.NavigationCompleted += OnNavigationCompleted;
         core.NewWindowRequested += OnNewWindowRequested;
         core.ProcessFailed += OnProcessFailed;
+        core.FrameCreated += OnFrameCreated;
         core.WebMessageReceived += OnWebMessageReceived;
         core.WindowCloseRequested += OnWindowCloseRequested;
         core.DownloadStarting += OnDownloadStarting;
+        core.IsDefaultDownloadDialogOpenChanged += OnDefaultDownloadDialogOpenChanged;
         core.ContainsFullScreenElementChanged += OnContainsFullScreenElementChanged;
+        core.IsDocumentPlayingAudioChanged += OnPlayingAudioChanged;
+        core.ScriptDialogOpening += OnScriptDialogOpening;
+        // An agent's window answers alert, confirm, prompt and "leave this page?" itself:
+        // shown, they would be modal boxes from a window the person cannot see, and the
+        // agent's next call into the page would wait on them for good. Off before the first
+        // navigation, which is when the engine reads it.
+        if (_owner.IsAgentWindow())
+            core.Settings.AreDefaultScriptDialogsEnabled = false;
         core.Find.MatchCountChanged += OnFindStatusChanged;
         core.Find.ActiveMatchIndexChanged += OnFindStatusChanged;
         webView.KeyDown += OnWebViewKeyDown;
 
         _owner.Blocker.Attach(core);
-        if (_owner.Env.Settings.PageAdCleanup && Blocking.PageCleanup.Script is { } script)
+        _engineProfileName = core.Profile.ProfileName;
+        if (CleanupScriptFor(_owner.Env.Settings, _engineProfileName) is { } script)
         {
             // Recorded before the await, so a settings change arriving during it sees this
             // registration and can take it away again.
             var adding = core.AddScriptToExecuteOnDocumentCreatedAsync(script);
-            _pageCleanupScript = (core, adding);
+            _pageCleanupScript = (core, adding, script);
             await adding;
         }
         await core.AddScriptToExecuteOnDocumentCreatedAsync(ErrorReporterScript);
+        // Gmail's service worker wedges every page it controls here; see SiteWorkarounds.
+        await core.AddScriptToExecuteOnDocumentCreatedAsync(SiteWorkarounds.GmailNoServiceWorkerScript);
+        // The site's own play, pause and next, for the toolbar's now-playing control.
+        await core.AddScriptToExecuteOnDocumentCreatedAsync(MediaControl.HookScript);
+        // A playlist song YouTube would start at its very end, which skips it.
+        await core.AddScriptToExecuteOnDocumentCreatedAsync(MediaControl.SongStartScript);
+        // A code the person applies at a checkout, for the price check's list of their codes.
+        await core.AddScriptToExecuteOnDocumentCreatedAsync(Shopping.Checkout.WatchScript);
+        // Which Google account the person picks on a sign-in; see GoogleSignIn.
+        await core.AddScriptToExecuteOnDocumentCreatedAsync(GoogleSignIn.ChoiceScript);
+        // Google's own sign-in chooser, the one the browser draws, watched in an agent's window
+        // only; before the first navigation so a page that asks at once is seen.
+        await RefreshFedCmAsync();
 
         State = TabState.Hidden;
+        ConsiderPlayingBehind();   // a hidden tab rebuilt out of sight stays up like before
         if (navigateToStoredUrl && Url is not ("" or "about:blank"))
             TryNavigateCore(Url);
         RaiseUpdated();
@@ -445,7 +711,116 @@ public sealed class Tab : ITabHandle, IDisposable
     // produces it and recorded before that task is awaited: recorded after, two changes
     // inside one round trip both saw nothing registered, the script went in twice and ran
     // twice on every page, and turning it off later took away only one of the two.
-    private (CoreWebView2 Core, Task<string> Id)? _pageCleanupScript;
+    //
+    // The text is kept as well, because it carries the relaxed sites: a change to that list
+    // swaps the registered script for one with the new list in it.
+    private (CoreWebView2 Core, Task<string> Id, string Text)? _pageCleanupScript;
+
+    /// <summary>
+    /// The frames the page's own document holds (not frames inside those), for signing in to a
+    /// form inside one (/login). UI thread only.
+    /// </summary>
+    private readonly List<CoreWebView2Frame> _frames = [];
+
+    private void OnFrameCreated(object? sender, CoreWebView2FrameCreatedEventArgs e)
+    {
+        var frame = e.Frame;
+        _frames.Add(frame);
+        frame.Destroyed += (_, _) => _frames.Remove(frame);
+    }
+
+    /// <summary>
+    /// Runs script in each frame the page's own document holds, at most twenty, and gives back
+    /// what each answered in time. UI thread. Nothing when the tab has no live page.
+    /// </summary>
+    internal async Task<IReadOnlyList<(CoreWebView2Frame Frame, string Result)>> ReadFramesAsync(string js, TimeSpan budget)
+    {
+        if (Core is null)
+            return [];
+        RefuseOwnPage();
+        var asked = _frames.Where(f => !FrameGone(f)).Take(20).ToList();
+        var answers = await Task.WhenAll(asked.Select(f => ReadFrameScriptAsync(f, js, budget)));
+        return asked.Zip(answers).Where(x => x.Second.InTime).Select(x => (x.First, x.Second.Result)).ToList();
+    }
+
+    /// <summary>Runs script in one of this page's frames. UI thread. Not in time when the frame is gone.</summary>
+    internal async Task<(string Result, bool InTime)> ReadFrameScriptAsync(CoreWebView2Frame frame, string js, TimeSpan budget)
+    {
+        if (Core is null || FrameGone(frame) || !_frames.Contains(frame))
+            return ("null", false);
+        try
+        {
+            var (result, inTime) = await WithBudget(frame.ExecuteScriptAsync(js), budget, "null");
+            return (result ?? "null", inTime);
+        }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException or ArgumentException)
+        {
+            DebugLog.Write($"a frame's script failed: {ex.Message}");
+            return ("null", false);
+        }
+    }
+
+    /// <summary>Whether the frame is gone (its page navigated away, or the frame was removed). UI thread.</summary>
+    internal static bool FrameGone(CoreWebView2Frame frame)
+    {
+        try
+        {
+            return frame.IsDestroyed() != 0;
+        }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>The FedCM chooser watch, in an agent's window only; see <see cref="FedCmWatch"/>.</summary>
+    private FedCmWatch? _fedCm;
+    private bool _fedCmStarting;   // UI thread only
+
+    /// <summary>The FedCM watch, for any thread; null outside an agent's window.</summary>
+    internal FedCmWatch? FedCm => Volatile.Read(ref _fedCm);
+
+    /// <summary>
+    /// Watches FedCM in an agent's window and stops in the person's. UI thread. A start still
+    /// under way when the tab moves is settled when it lands, by where the tab is then (no
+    /// await between that look and keeping or stopping it). A start the engine refuses is
+    /// written down and not tried again until the next view or move.
+    /// </summary>
+    private async Task RefreshFedCmAsync()
+    {
+        if (Core is not { } core)
+            return;
+        bool agentWindow = _owner.IsAgentWindow();
+        if (!agentWindow)
+        {
+            if (Interlocked.Exchange(ref _fedCm, null) is { } old)
+                old.Stop();
+            return;
+        }
+        if (_fedCm is not null || _fedCmStarting)
+            return;
+        _fedCmStarting = true;
+        try
+        {
+            var watch = await FedCmWatch.StartAsync(core);
+            if (watch is null)
+                return;
+            if (Core != core || !_owner.IsAgentWindow())
+                watch.Stop();
+            else
+                Volatile.Write(ref _fedCm, watch);
+        }
+        finally
+        {
+            _fedCmStarting = false;
+        }
+    }
+
+    /// <summary>The cleanup script these settings want registered in a view of this profile, or none. Whether uBO Lite runs is per profile.</summary>
+    private static string? CleanupScriptFor(Settings settings, string engineProfileName)
+        => settings.PageAdCleanup
+            ? Blocking.PageCleanup.ScriptFor(Blocking.RelaxedSites.Parse(settings.RelaxedSites), Blocking.UBlockLite.IsLoadedIn(engineProfileName))
+            : null;
 
     // Settings that changed while this tab was suspended, applied when it wakes. Nothing is
     // pushed into a suspended view, because calls into one can wake it, and a tab woken
@@ -465,25 +840,32 @@ public sealed class Tab : ITabHandle, IDisposable
             _settingsWhileAsleep = settings;
             return;
         }
+        // One at a time: the swap below awaits between taking the old script out and putting
+        // the new one in, and two changes inside that moment registered the script twice.
+        await _settingsGate.WaitAsync();
         try
         {
             // Inside the try: the getter itself throws once the browser process is gone,
             // and this task is discarded by its caller, so nothing else would see it.
             if (Core is not { } core)
                 return;
-            BrowserEnvironment.ApplyViewSettings(core, settings);
+            BrowserEnvironment.ApplyViewSettings(core, settings, _owner.IsAgentWindow());
             bool registered = _pageCleanupScript is { } current && current.Core == core;
-            if (settings.PageAdCleanup && !registered && Blocking.PageCleanup.Script is { } script)
+            string? wanted = CleanupScriptFor(settings, _engineProfileName ?? core.Profile.ProfileName);
+            // Turned off, or a different script wanted (the relaxed sites changed, or the
+            // file did): the one there goes first, so a page never runs two.
+            if (registered && wanted != _pageCleanupScript!.Value.Text)
             {
-                var adding = core.AddScriptToExecuteOnDocumentCreatedAsync(script);
-                _pageCleanupScript = (core, adding);
-                await adding;
-            }
-            else if (!settings.PageAdCleanup && registered)
-            {
-                var added = _pageCleanupScript!.Value.Id;
+                var added = _pageCleanupScript.Value.Id;
                 _pageCleanupScript = null;
+                registered = false;
                 core.RemoveScriptToExecuteOnDocumentCreated(await added);
+            }
+            if (wanted is not null && !registered)
+            {
+                var adding = core.AddScriptToExecuteOnDocumentCreatedAsync(wanted);
+                _pageCleanupScript = (core, adding, wanted);
+                await adding;
             }
         }
         catch (Exception ex)
@@ -491,7 +873,13 @@ public sealed class Tab : ITabHandle, IDisposable
             // A renderer that died a moment ago. The next build takes the settings anyway.
             DebugLog.Write($"live settings not applied url={Url}: {ex.Message}");
         }
+        finally
+        {
+            _settingsGate.Release();
+        }
     }
+
+    private readonly SemaphoreSlim _settingsGate = new(1, 1);
 
     /// <summary>
     /// Whether a navigation held for a slow build should go ahead now it has finished: only
@@ -565,11 +953,11 @@ public sealed class Tab : ITabHandle, IDisposable
         // The person went to another tab while this one was waking, which for a discarded
         // tab is seconds of building a view. Showing it now would put its page over the tab
         // the strip says is selected, and every tab clicked after it would be fighting it.
-        // Built and left hidden is what the lifecycle manager expects of a background tab.
+        // Built and left hidden is what a background tab looks like.
         if (_webView is not null && _owner is { } manager && manager.ActiveTab != this)
         {
             Breadcrumbs.Note($"{Id} woke after the person moved on, left hidden");
-            LastActiveUtc = DateTime.UtcNow;   // built just now: not due to sleep on an old timestamp
+            LastActiveUtc = DateTime.UtcNow;   // built just now
             return;
         }
         if (_webView is null)
@@ -583,6 +971,8 @@ public sealed class Tab : ITabHandle, IDisposable
                 RaiseBuildFailed();
             return;
         }
+        _playsBehind = false;
+        PlaceInPageArea(_webView);   // it may have been playing behind, out of the page area
         _webView.Visible = true; // auto-resumes a suspended page
         _webView.BringToFront();
         HasRendered = true;
@@ -606,6 +996,10 @@ public sealed class Tab : ITabHandle, IDisposable
         if (State != TabState.Suspended)
             State = TabState.Hidden;
         LastActiveUtc = DateTime.UtcNow;
+        // Hidden first and then put up again rather than never hidden: hiding is what takes the
+        // keyboard away from a page, and the person's keys must not go on to a tab out of sight.
+        _playsBehind = false;
+        ConsiderPlayingBehind();
         RaiseUpdated();
     }
 
@@ -625,21 +1019,69 @@ public sealed class Tab : ITabHandle, IDisposable
     }
 
     /// <summary>Silences a tab without pausing it. Note an audible tab is exempt from
-    /// suspension whether or not it is muted: it is still doing work.</summary>
+    /// suspension whether or not it is muted: it is still doing work.
+    ///
+    /// Remembered on the tab as well as set on the engine, and given to every view the tab
+    /// builds. A mute used to live only in the engine, so a tab with no view yet could not
+    /// be muted at all, and a rebuilt view came back audible. That first case is the one an
+    /// agent needs: a tab it opens muted has to be silent from its first frame, not from
+    /// the moment after the page has already started playing.
+    ///
+    /// This is the choice (the person's Ctrl+M, an agent's muted tab). The engine is also
+    /// told to be silent while the tab is in a hidden agent window (<see cref="SilencedByWindow"/>),
+    /// which is not a choice and is not reported here: shown again, the tab plays as chosen.</summary>
     public bool IsMuted
     {
-        get { try { return Core?.IsMuted ?? false; } catch { return false; } }
+        get => _muted;
         set
         {
-            try
-            {
-                if (Core is { } core)
-                {
-                    core.IsMuted = value;
-                    RaiseUpdated(); // the strip marks muted tabs
-                }
-            }
-            catch { }
+            _muted = value;
+            ApplyMute();
+            RaiseUpdated(); // the strip marks muted tabs
+        }
+    }
+
+    private bool _muted;
+
+    // Read from the window on the UI thread; a plain field so other threads can report it.
+    private volatile bool _silencedByWindow;
+
+    /// <summary>
+    /// Whether the window this tab is in keeps it silent: an agent's window the person cannot
+    /// see. The person asked never to hear an agent's hidden work, a video it plays to check
+    /// something included; its page still plays, only the sound is off. Showing the window
+    /// gives the sound back, hiding it takes it away (<see cref="RefreshSound"/>).
+    /// </summary>
+    internal bool SilencedByWindow => _silencedByWindow;
+
+    /// <summary>What the engine is told: silent when muted by choice, or by a hidden window.</summary>
+    internal static bool EngineMuted(bool muted, bool silencedByWindow) => muted || silencedByWindow;
+
+    /// <summary>What this tab tells the engine, every time it tells it anything about sound.</summary>
+    internal bool EngineIsToldMuted => EngineMuted(_muted, _silencedByWindow);
+
+    /// <summary>
+    /// Asks the window again whether it is a hidden agent window and sets the sound to match.
+    /// Called when a view is built, when the tab moves to another window, and by the window
+    /// when it is hidden or shown. It does not raise Updated: the tab's own choice, which is
+    /// what the strip shows, has not changed.
+    /// </summary>
+    internal void RefreshSound()
+    {
+        _silencedByWindow = _owner.IsHiddenWindow();
+        ApplyMute();
+    }
+
+    private void ApplyMute()
+    {
+        try
+        {
+            if (Core is { } core)
+                core.IsMuted = EngineIsToldMuted;
+        }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException or ObjectDisposedException)
+        {
+            DebugLog.Write($"the sound setting could not be changed: {ex.Message}");
         }
     }
 
@@ -651,13 +1093,318 @@ public sealed class Tab : ITabHandle, IDisposable
     public event EventHandler? CloseRequested;
 
     /// <summary>A download started on this tab; the window hands it to the shared list.</summary>
-    public event EventHandler<CoreWebView2DownloadOperation>? DownloadStarted;
+    public event DownloadListener? DownloadStarted;
+
+    /// <summary>
+    /// A window taking a download of this tab's: true once it lists it, false when it cannot
+    /// (a window still starting), which leaves the download to the engine's own flyout rather
+    /// than downloading with nothing saying so.
+    /// </summary>
+    public delegate bool DownloadListener(Tab tab, CoreWebView2DownloadOperation operation);
 
     /// <summary>Raised when a find pass reports new counts, so the find bar can redraw.</summary>
     public event EventHandler? FindStatusChanged;
     /// <summary>Raised when the page enters or leaves its own fullscreen, which for a
     /// video means the chrome has to get out of the way.</summary>
     public event EventHandler<bool>? FullScreenChanged;
+
+    /// <summary>Whether the page is in its own fullscreen right now. False with no view to ask.</summary>
+    public bool IsFullScreen
+    {
+        get
+        {
+            try
+            {
+                return Core?.ContainsFullScreenElement ?? false;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException
+                or System.Runtime.InteropServices.COMException)
+            {
+                // A view being taken down answers by throwing, and the answer then is "no".
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Asks the page to leave its fullscreen. Fire and forget: the window does not wait on the
+    /// answer, because a page that ignores the request is the case this is for.
+    /// </summary>
+    public void ExitFullScreen()
+    {
+        try
+        {
+            _ = Core?.ExecuteScriptAsync("document.fullscreenElement && document.exitFullscreen()");
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException
+            or System.Runtime.InteropServices.COMException)
+        {
+            // Nothing to ask, so nothing to leave.
+        }
+    }
+
+    /// <summary>
+    /// What the window in front of this tab decided when the page last asked for the whole
+    /// screen: see <see cref="FullScreenPolicy"/>. Kept here and not in the window, so it goes
+    /// with the tab when it is moved to another window and is gone when the tab is.
+    /// </summary>
+    internal FullScreenVerdict FullScreenVerdict { get; set; }
+
+    private long _agentActedTicks;
+
+    /// <summary>
+    /// Records that an agent has just run something in this page. Script run through the engine
+    /// counts as a click by the person for the purposes of a fullscreen request, so the window
+    /// uses this to tell a video the person sent fullscreen from one an agent's click did.
+    /// </summary>
+    internal void NoteAgentAction() => Interlocked.Exchange(ref _agentActedTicks, DateTime.UtcNow.Ticks);
+
+    // Marks taken from one counter shared by every tab, so their order is the order things
+    // happened in: a clock can step back, and two readings inside its resolution tie.
+    private static long s_marks;
+    private long _documentStarted;     // when the document on screen began (ContentLoading)
+    private long _agentScript;         // when an agent's script last started or ended here
+    private int _agentScriptsRunning;
+    // 1 after a Back or Forward in a tab an agent has scripted, until a page loads afresh: a
+    // page restored from the back-forward cache is the old document, script and all, and
+    // whether the engine says it began again was not established.
+    private int _historyAfterScript;
+    // The last main-frame navigation started, and whether it was Back or Forward. UI thread only.
+    private (ulong Id, bool History)? _lastNavigationStarted;
+
+    /// <summary>An agent's script (/eval) is about to run in this tab. Pair with <see cref="AgentScriptOver"/>.</summary>
+    internal void AgentScriptStarting()
+    {
+        Interlocked.Increment(ref _agentScriptsRunning);
+        Interlocked.Exchange(ref _agentScript, Interlocked.Increment(ref s_marks));
+    }
+
+    /// <summary>
+    /// The script is over, however it ended. Marked again: one asked for on one page runs on
+    /// the next if the tab moves on in between, and this mark is later than that page's start.
+    /// </summary>
+    internal void AgentScriptOver()
+    {
+        Interlocked.Exchange(ref _agentScript, Interlocked.Increment(ref s_marks));
+        Interlocked.Decrement(ref _agentScriptsRunning);
+    }
+
+    /// <summary>
+    /// Whether an agent's script may have run, or be running, in the document now on screen.
+    /// A saved password is not sent from such a page (/login): the script could have pointed
+    /// the form somewhere else, or be waiting to read what is typed.
+    /// </summary>
+    internal bool AgentScriptedThisDocument => ScriptedThisDocument(
+        Volatile.Read(ref _agentScriptsRunning), Interlocked.Read(ref _agentScript),
+        Interlocked.Read(ref _documentStarted), Volatile.Read(ref _historyAfterScript) != 0);
+
+    /// <summary>
+    /// A script running now, one marked at or after the document began, or a Back or Forward
+    /// since a script all count; a tab never scripted does not.
+    /// </summary>
+    internal static bool ScriptedThisDocument(int running, long scriptMark, long documentMark, bool historyAfterScript)
+        => running > 0 || historyAfterScript || (scriptMark != 0 && scriptMark >= documentMark);
+
+    private readonly object _driverGate = new();
+    private string? _driverKey;
+    private DateTime _drivenUtc;
+
+    /// <summary>
+    /// Records which agent is acting in this tab, as each of its requests starts, so a
+    /// download the tab starts can be put down to that agent and listed to it alone.
+    /// </summary>
+    internal void NoteDrivenBy(string agentKey)
+    {
+        lock (_driverGate)
+        {
+            _driverKey = agentKey;
+            _drivenUtc = DateTime.UtcNow;
+        }
+    }
+
+    /// <summary>The agent that acted in this tab within <paramref name="span"/> of <paramref name="nowUtc"/>, or null.</summary>
+    internal string? DrivenWithin(TimeSpan span, DateTime nowUtc)
+    {
+        lock (_driverGate)
+            return _driverKey is not null && nowUtc - _drivenUtc < span ? _driverKey : null;
+    }
+
+    /// <summary>A page dialog this tab answered by itself, for the agent to read back.</summary>
+    /// <param name="Kind">alert, confirm, prompt or beforeunload.</param>
+    /// <param name="Answer">What a prompt was answered with, or null.</param>
+    internal sealed record DialogSeen(DateTime AtUtc, string Kind, string Message, bool Accepted, string? Answer);
+
+    internal const int MaxDialogs = 10;
+
+    /// <summary>
+    /// A page dialog in the person's window while the engine still has its own turned off:
+    /// asked of them in a plain box, after the engine's event has returned, which is when a
+    /// modal window may come up without the engine throwing on the re-entry.
+    /// </summary>
+    private void AskPersonInstead(CoreWebView2ScriptDialogOpeningEventArgs e)
+    {
+        CoreWebView2Deferral deferral;
+        try
+        {
+            deferral = e.GetDeferral();
+        }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException)
+        {
+            DebugLog.Write($"a page dialog could not be deferred: {ex.Message}");
+            return;
+        }
+        var host = _owner.Host;
+        void Answer()
+        {
+            try
+            {
+                var window = host.FindForm();
+                string site = Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri) && uri.Host.Length > 0 ? uri.Host : "This page";
+                string title = $"{site} says";
+                switch (e.Kind)
+                {
+                    case CoreWebView2ScriptDialogKind.Alert:
+                        MessageBox.Show(window, e.Message, title, MessageBoxButtons.OK);
+                        e.Accept();
+                        break;
+                    case CoreWebView2ScriptDialogKind.Confirm:
+                        if (MessageBox.Show(window, e.Message, title, MessageBoxButtons.OKCancel) == DialogResult.OK)
+                            e.Accept();
+                        break;
+                    case CoreWebView2ScriptDialogKind.Prompt:
+                        if (PromptBox.Ask(window, title, e.Message, e.DefaultText) is { } answer)
+                        {
+                            e.ResultText = answer;
+                            e.Accept();
+                        }
+                        break;
+                    default:
+                        if (MessageBox.Show(window, "Leave this page? Changes you made may not be saved.", title, MessageBoxButtons.OKCancel) == DialogResult.OK)
+                            e.Accept();
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                // Run from BeginInvoke, where anything escaping would reach the thread
+                // exception handler the app does not have. The page gets Cancel.
+                DebugLog.WriteAlways($"a page dialog could not be shown: {ex}");
+            }
+            finally
+            {
+                try { deferral.Complete(); }
+                catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException) { }
+            }
+        }
+        try
+        {
+            host.BeginInvoke(Answer);
+        }
+        catch (InvalidOperationException)
+        {
+            // The window is gone; so is the page that asked.
+            try { deferral.Complete(); }
+            catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException) { }
+        }
+    }
+    private readonly object _dialogGate = new();
+    private readonly List<DialogSeen> _dialogs = new();
+    private int _dialogCount;
+    private bool _acceptDialogs = true;
+    private string? _promptAnswer;
+
+    /// <summary>The last few dialogs this tab answered, the newest last. Any thread.</summary>
+    internal IReadOnlyList<DialogSeen> RecentDialogs
+    {
+        get { lock (_dialogGate) return _dialogs.ToArray(); }
+    }
+
+    /// <summary>How many dialogs this tab has answered, ever: a mark to tell which came after a click.</summary>
+    internal int DialogCount
+    {
+        get { lock (_dialogGate) return _dialogCount; }
+    }
+
+    /// <summary>The dialogs answered after <paramref name="mark"/>, a <see cref="DialogCount"/> taken earlier.</summary>
+    internal IReadOnlyList<DialogSeen> DialogsSince(int mark)
+    {
+        lock (_dialogGate)
+        {
+            int newer = Math.Min(_dialogCount - mark, _dialogs.Count);
+            return newer <= 0 ? [] : _dialogs.Skip(_dialogs.Count - newer).ToArray();
+        }
+    }
+
+    /// <summary>
+    /// How the next dialogs are answered: confirm and prompt accepted (OK) or dismissed
+    /// (Cancel), and the text a prompt gets (null: its default). Alerts are always OK, and
+    /// "leave this page?" always leaves, since an agent navigating meant to. Any thread.
+    /// </summary>
+    internal (bool Accept, string? PromptAnswer) DialogPolicy
+    {
+        get { lock (_dialogGate) return (_acceptDialogs, _promptAnswer); }
+        set { lock (_dialogGate) { _acceptDialogs = value.Accept; _promptAnswer = value.PromptAnswer; } }
+    }
+
+    /// <summary>Whether a dialog is accepted and what a prompt says, by its kind and the policy. Apart from the engine, for tests.</summary>
+    internal static (bool Accept, string? Text) AnswerFor(string kind, string defaultText, bool acceptPolicy, string? promptAnswer)
+        => kind switch
+        {
+            "alert" or "beforeunload" => (true, null),
+            "prompt" => acceptPolicy ? (true, promptAnswer ?? defaultText) : (false, null),
+            _ => (acceptPolicy, null),
+        };
+
+    /// <summary>Keeps a dialog this tab answered, the last <see cref="MaxDialogs"/> of them, each message cut to 500 characters.</summary>
+    internal void RecordDialog(string kind, string message, bool accepted, string? answer)
+    {
+        lock (_dialogGate)
+        {
+            _dialogs.Add(new DialogSeen(DateTime.UtcNow, kind, message.Length > 500 ? message[..500] : message, accepted, answer));
+            if (_dialogs.Count > MaxDialogs)
+                _dialogs.RemoveAt(0);
+            _dialogCount++;
+        }
+    }
+
+    private void OnScriptDialogOpening(object? sender, CoreWebView2ScriptDialogOpeningEventArgs e)
+    {
+        // Only raised with the engine's own dialogs off, which is an agent's window, or one
+        // that has just become the person's and not navigated since.
+        if (!_owner.IsAgentWindow())
+        {
+            AskPersonInstead(e);
+            return;
+        }
+        try
+        {
+            string kind = e.Kind switch
+            {
+                CoreWebView2ScriptDialogKind.Alert => "alert",
+                CoreWebView2ScriptDialogKind.Confirm => "confirm",
+                CoreWebView2ScriptDialogKind.Prompt => "prompt",
+                _ => "beforeunload",
+            };
+            var (accept, prompt) = DialogPolicy;
+            var (yes, text) = AnswerFor(kind, e.DefaultText ?? "", accept, prompt);
+            if (text is not null)
+                e.ResultText = text;
+            if (yes)
+                e.Accept();
+            RecordDialog(kind, e.Message ?? "", yes, text);
+        }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException)
+        {
+            DebugLog.Write($"a page dialog could not be answered: {ex.Message}");
+        }
+    }
+
+    /// <summary>Whether <see cref="NoteAgentAction"/> was called within the last <paramref name="span"/>.</summary>
+    internal bool AgentActedWithin(TimeSpan span)
+    {
+        long ticks = Interlocked.Read(ref _agentActedTicks);
+        return ticks != 0 && DateTime.UtcNow - new DateTime(ticks, DateTimeKind.Utc) < span;
+    }
 
     public int FindMatchCount { get; private set; }
     public int FindActiveMatch { get; private set; }
@@ -723,26 +1470,158 @@ public sealed class Tab : ITabHandle, IDisposable
         });
     }
 
+    // When this tab last took a download over from the engine, and last left one to it: the
+    // engine's own flyout is closed only for a download of ours (ClosesEngineFlyout).
+    private DateTime _lastDownloadTakenUtc = DateTime.MinValue;
+    private DateTime _lastDownloadLeftUtc = DateTime.MinValue;
+
+    /// <summary>
+    /// How long a download is held for a window to start listening: a tab moving between
+    /// windows has no listener from the old window letting go until the new one takes it,
+    /// which a slow wake of the tab beside it stretches to seconds.
+    /// </summary>
+    internal static readonly TimeSpan ListenerWait = TimeSpan.FromSeconds(10);
+
     /// <summary>
     /// Keeps the engine's own save location and behaviour, but hides its download
     /// flyout: our downloads window replaces it, and two competing lists is worse
-    /// than either alone.
+    /// than either alone. With nobody listening yet (a tab between windows), the download
+    /// is held, by the engine's deferral, until a window takes the tab, for
+    /// <see cref="ListenerWait"/> at most; then it is left to the engine's flyout rather
+    /// than downloading with nothing saying so.
     /// </summary>
-    private void OnDownloadStarting(object? sender, CoreWebView2DownloadStartingEventArgs e)
+    private async void OnDownloadStarting(object? sender, CoreWebView2DownloadStartingEventArgs e)
+    {
+        CoreWebView2Deferral? deferral = null;
+        try
+        {
+            var listener = DownloadStarted;
+            if (listener is null)
+            {
+                var core = Core;
+                bool gone() => _disposed || !ReferenceEquals(Core, core);
+                deferral = e.GetDeferral();
+                listener = await WaitForListenerAsync(() => DownloadStarted, gone, ListenerWait, () => Task.Delay(100), () => DateTime.UtcNow);
+                if (gone())
+                {
+                    // Discarded or closed while it waited: the engine has it, with the view.
+                    DebugLog.WriteAlways($"download left to the engine ({Id}): the view went while it waited");
+                    return;
+                }
+                if (listener is null)
+                {
+                    // Always written, without the address: the person saw the engine's flyout
+                    // "sometimes" instead of ours, and this is one way it happens.
+                    _lastDownloadLeftUtc = DateTime.UtcNow;
+                    DebugLog.WriteAlways($"download left to the engine ({Id}): nothing was listening");
+                    return;
+                }
+                DebugLog.WriteAlways($"a download waited for a window to listen ({Id})");
+            }
+            e.Handled = true;
+            if (!listener(this, e.DownloadOperation))
+            {
+                e.Handled = false;
+                _lastDownloadLeftUtc = DateTime.UtcNow;
+                DebugLog.WriteAlways($"download left to the engine ({Id}): the window could not list it");
+                return;
+            }
+            // Only once it is ours: a listener that refused or threw leaves it to the engine.
+            _lastDownloadTakenUtc = DateTime.UtcNow;
+        }
+        catch (Exception ex)
+        {
+            try { e.Handled = false; } catch { } // the engine's flyout rather than losing the file
+            _lastDownloadLeftUtc = DateTime.UtcNow;
+            DebugLog.WriteAlways($"download left to the engine ({Id}): {ex.GetType().Name}");
+        }
+        finally
+        {
+            // An async void: nothing may escape it, and a view gone while the download waited
+            // can refuse this too.
+            try
+            {
+                deferral?.Complete();
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteAlways($"a held download could not be let go ({Id}): {ex.GetType().Name}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Waits for a listener to appear: asked at once, then after each <paramref name="delay"/>
+    /// until it is there, <paramref name="stop"/> says to give up, or <paramref name="wait"/>
+    /// has passed. Null when none came.
+    /// </summary>
+    internal static async Task<T?> WaitForListenerAsync<T>(Func<T?> get, Func<bool> stop, TimeSpan wait, Func<Task> delay, Func<DateTime> now)
+        where T : class
+    {
+        var until = now() + wait;
+        T? found;
+        while ((found = get()) is null && !stop() && now() < until)
+            await delay();
+        return stop() ? null : found;
+    }
+
+    /// <summary>How long after taking a download over the engine's own flyout is taken to be about it.</summary>
+    internal static readonly TimeSpan EngineFlyoutWindow = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// Whether the engine's own download flyout, just opened, is closed: when this tab took a
+    /// download over a moment ago and has left none to the engine since, ours is showing it
+    /// and the flyout is a second list of the same file. Any other time it is left open: it
+    /// may be the only thing saying a file is downloading.
+    /// </summary>
+    internal static bool ClosesEngineFlyout(bool open, DateTime lastTakenUtc, DateTime lastLeftUtc, DateTime nowUtc)
+        => open
+           && nowUtc - lastTakenUtc >= TimeSpan.Zero && nowUtc - lastTakenUtc < EngineFlyoutWindow
+           && lastLeftUtc < lastTakenUtc;
+
+    /// <summary>
+    /// What is done when the engine says its flyout opened, after its event has returned:
+    /// asked again whether it is open (it may have shut by then), closed if it is about a
+    /// download of ours, and either way written down. Answers what it did.
+    /// </summary>
+    internal static string CloseEngineFlyoutIfOurs(Func<bool> isOpen, DateTime lastTakenUtc, DateTime lastLeftUtc, DateTime nowUtc, Action close)
+    {
+        if (!isOpen())
+            return "shut again by itself";
+        if (!ClosesEngineFlyout(true, lastTakenUtc, lastLeftUtc, nowUtc))
+            return "no download of ours, left open";
+        close();
+        return isOpen() ? "a download of ours, but it stayed open" : "a download of ours, closed";
+    }
+
+    private void OnDefaultDownloadDialogOpenChanged(object? sender, object e)
     {
         try
         {
-            // Handled only when something is listening to track it; otherwise the engine's
-            // own flyout shows it, rather than the file downloading with nothing saying so.
-            if (DownloadStarted is null)
+            if (Core is not { IsDefaultDownloadDialogOpen: true })
                 return;
-            e.Handled = true;
-            DownloadStarted.Invoke(this, e.DownloadOperation);
         }
-        catch
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException or ObjectDisposedException)
         {
-            e.Handled = false; // fall back to the engine's flyout rather than losing the file
+            return;
         }
+        // Not from inside the engine's own event: re-entering it there is what it throws on.
+        AfterCallback(() =>
+        {
+            try
+            {
+                if (_disposed || Core is not { } core)
+                    return;
+                var now = DateTime.UtcNow;
+                long since = _lastDownloadTakenUtc == DateTime.MinValue ? -1 : (long)(now - _lastDownloadTakenUtc).TotalSeconds;
+                string did = CloseEngineFlyoutIfOurs(() => core.IsDefaultDownloadDialogOpen, _lastDownloadTakenUtc, _lastDownloadLeftUtc, now, core.CloseDefaultDownloadDialog);
+                DebugLog.WriteAlways($"the engine's download flyout opened ({Id}); {did} (last download of ours {(since < 0 ? "never" : since + " s ago")})");
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteAlways($"the engine's download flyout could not be closed ({Id}): {ex.GetType().Name}");
+            }
+        });
     }
 
     private void OnContainsFullScreenElementChanged(object? sender, object e)
@@ -773,6 +1652,35 @@ public sealed class Tab : ITabHandle, IDisposable
         _owner = newOwner;
         if (_webView is not null)
             newOwner.Host.Controls.Add(_webView);
+        RefreshDialogMode();
+        RefreshSound();
+    }
+
+    /// <summary>
+    /// Puts page dialogs back in the hands of whoever owns the window now: answered by the
+    /// tab itself in an agent's window, shown in the person's. Called when a tab moves
+    /// between windows and when an agent's window becomes the person's. The engine reads
+    /// the setting at the next navigation, so until then a dialog in what is now the
+    /// person's window is asked of them by <see cref="AskPersonInstead"/>.
+    /// Whether the window offers to save passwords goes the same way, for the same reason
+    /// (<see cref="BrowserEnvironment.SavesPasswords"/>).
+    /// </summary>
+    internal void RefreshDialogMode()
+    {
+        if (Core is not { } core)
+            return;
+        try
+        {
+            bool agentWindow = _owner.IsAgentWindow();
+            core.Settings.AreDefaultScriptDialogsEnabled = !agentWindow;
+            core.Settings.IsPasswordAutosaveEnabled = BrowserEnvironment.SavesPasswords(_owner.Env.Settings, agentWindow);
+        }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException)
+        {
+            DebugLog.Write($"the dialog setting could not be changed: {ex.Message}");
+        }
+        // Google's chooser is watched in an agent's window only; see FedCmWatch.
+        _ = RefreshFedCmAsync();
     }
 
     /// <summary>
@@ -790,6 +1698,10 @@ public sealed class Tab : ITabHandle, IDisposable
         FullScreenChanged = null;
         ViewBuildFailed = null;
         PageRequest = null;
+        NotRespondingChanged = null;
+        DiscardedAfterHang = null;
+        // Whose choice it was is judged by the window the tab is in now.
+        GoogleAccountChosen = null;
     }
 
     /// <summary>
@@ -1895,6 +2807,73 @@ public sealed class Tab : ITabHandle, IDisposable
         return stream.ToArray();
     }
 
+    /// <summary>
+    /// A small JPEG of what the tab last drew, for the agents page to show the person, or
+    /// null when there is nothing to take without disturbing it: no view, a tab asleep, one
+    /// of the browser's own pages, or a capture that did not come back within the budget.
+    ///
+    /// Unlike <see cref="CaptureScreenshotAsync"/> it never wakes the tab or waits for its
+    /// page, and does not count as using it, so a page watching an agent's tabs every few
+    /// seconds does not keep a sleeping one awake or hold a frozen one up.
+    /// </summary>
+    internal async Task<byte[]?> CaptureThumbnailAsync(int maxWidth, TimeSpan budget)
+    {
+        if (State is TabState.Suspended or TabState.Discarded || Core is not { } core)
+            return null;
+        if (RefusalFor(Url, _navigationUnderWay?.Uri, CommittedUrl) is not null)
+            return null;
+        byte[] jpeg;
+        try
+        {
+            var (bytes, inTime) = await WithBudget(CaptureJpegAsync(core), budget, Array.Empty<byte>());
+            if (!inTime || bytes.Length == 0)
+                return null;
+            jpeg = bytes;
+        }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException or ObjectDisposedException)
+        {
+            return null;   // the view went, or the engine would not capture it now
+        }
+        return await Task.Run(() => Shrink(jpeg, maxWidth));
+    }
+
+    private static async Task<byte[]> CaptureJpegAsync(CoreWebView2 core)
+    {
+        using var stream = new MemoryStream();
+        await core.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Jpeg, stream);
+        return stream.ToArray();
+    }
+
+    /// <summary>An image made at most <paramref name="maxWidth"/> wide, as a JPEG; null if it cannot be read.</summary>
+    internal static byte[]? Shrink(byte[] image, int maxWidth)
+    {
+        try
+        {
+            using var input = new MemoryStream(image);
+            using var source = System.Drawing.Image.FromStream(input);
+            if (source.Width <= 0 || source.Height <= 0)
+                return null;
+            int width = Math.Min(maxWidth, source.Width);
+            int height = Math.Max(1, (int)Math.Round(source.Height * (width / (double)source.Width)));
+            using var small = new System.Drawing.Bitmap(width, height);
+            using (var g = System.Drawing.Graphics.FromImage(small))
+            {
+                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                g.DrawImage(source, 0, 0, width, height);
+            }
+            var codec = System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == System.Drawing.Imaging.ImageFormat.Jpeg.Guid);
+            using var quality = new System.Drawing.Imaging.EncoderParameters(1);
+            quality.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 78L);
+            using var output = new MemoryStream();
+            small.Save(output, codec, quality);
+            return output.ToArray();
+        }
+        catch (Exception ex) when (ex is ArgumentException or System.Runtime.InteropServices.ExternalException or OutOfMemoryException)
+        {
+            return null;   // GDI+ answers a bad image with any of these
+        }
+    }
+
     public void GoBack() { try { Core?.GoBack(); } catch { } }
     public void GoForward() { try { Core?.GoForward(); } catch { } }
     public void Reload() { try { Core?.Reload(); } catch { } }
@@ -1902,7 +2881,7 @@ public sealed class Tab : ITabHandle, IDisposable
     public void OpenDevTools() { try { Core?.OpenDevToolsWindow(); } catch { } }
     public void OpenTaskManager() { try { Core?.OpenTaskManagerWindow(); } catch { } }
 
-    // --- ITabHandle (called only by TabLifecycleManager) ---
+    // --- ITabHandle (suspend and discard; nothing calls the suspend half on a timer any more) ---
 
     public async Task<bool> TrySuspendAsync()
     {
@@ -1988,6 +2967,15 @@ public sealed class Tab : ITabHandle, IDisposable
         RaiseUpdated();
     }
 
+    // A new document, not a same-document move (pushState, a #fragment): anything an agent's
+    // script did to the last one is gone with it. See AgentScriptedThisDocument.
+    private void OnContentLoading(object? sender, CoreWebView2ContentLoadingEventArgs e)
+    {
+        Interlocked.Exchange(ref _documentStarted, Interlocked.Increment(ref s_marks));
+        if (_lastNavigationStarted is { History: false } started && started.Id == e.NavigationId)
+            Volatile.Write(ref _historyAfterScript, 0);
+    }
+
     private void OnHistoryChanged(object? sender, object e) => RaiseUpdated();
 
     private async void OnFaviconChanged(object? sender, object e)
@@ -2021,6 +3009,15 @@ public sealed class Tab : ITabHandle, IDisposable
             _recentErrors.Clear(); // fresh page, fresh slate for the error indicator
         // Redirects included: the same navigation, now heading somewhere else.
         NoteNavigationUnderWay(e.NavigationId, e.Uri);
+        bool history;
+        try { history = e.NavigationKind == CoreWebView2NavigationKind.BackOrForward; }
+        catch (Exception ex) when (ex is NotImplementedException or System.Runtime.InteropServices.COMException)
+        {
+            history = true;   // a runtime that cannot say: taken as the case that is refused
+        }
+        _lastNavigationStarted = (e.NavigationId, history);
+        if (history && Interlocked.Read(ref _agentScript) != 0)
+            Volatile.Write(ref _historyAfterScript, 1);
 
         // Hand this navigation to whoever asked for this url. Redirects are skipped: the
         // engine keeps the same NavigationId across one, so re-stamping would be a no-op
@@ -2030,11 +3027,100 @@ public sealed class Tab : ITabHandle, IDisposable
         {
             NoteNavigationStarted(e.NavigationId);
             StampLoadWaiters(e.NavigationId, e.Uri);
+            // The typed site's own navigation is the first to start for its address; any
+            // other navigation starting means the person has gone elsewhere.
+            (_wwwRetry, _wwwRetryNavigation) = ClaimWwwRetry(_wwwRetry, _wwwRetryNavigation, _wwwRetryArmedAt, Environment.TickCount64, e.Uri, e.NavigationId);
         }
     }
 
+    // A site typed into the address bar as a bare name, and the www. address to try when that
+    // name does not exist (see ArmWwwRetry).
+    private (string Url, string Alternative)? _wwwRetry;
+    private ulong _wwwRetryNavigation;
+    private long _wwwRetryArmedAt;
+
+    /// <summary>How long an arming waits for its navigation to start: one that never starts (a tab that could not) is forgotten.</summary>
+    internal const long WwwRetryArmedFor = 10_000;
+
+    /// <summary>
+    /// For an address the person typed as a bare name ("mixamo.com"): if that name turns out not
+    /// to exist, go to www. of it instead, once. Other browsers do the same, and without it the
+    /// person had to search for the site and click the result. Called just before navigating.
+    /// </summary>
+    internal void ArmWwwRetry(string url)
+    {
+        _wwwRetry = UrlHeuristics.WwwAlternative(url) is { } alternative ? (url, alternative) : null;
+        _wwwRetryNavigation = 0;
+        _wwwRetryArmedAt = Environment.TickCount64;
+    }
+
+    /// <summary>
+    /// A navigation starting while a retry is armed: the first one to the typed address, within
+    /// <see cref="WwwRetryArmedFor"/> of arming, claims it; any other start, or one too late,
+    /// disarms it (the person or a page went elsewhere). A claimed retry stays with its navigation.
+    /// </summary>
+    internal static ((string Url, string Alternative)? Armed, ulong Navigation) ClaimWwwRetry(
+        (string Url, string Alternative)? armed, ulong claimed, long armedAt, long now, string startUri, ulong startNavigation)
+    {
+        if (armed is not { } retry)
+            return (null, 0);
+        if (claimed != 0)
+            return startNavigation == claimed ? (armed, claimed) : (null, 0);
+        return now - armedAt <= WwwRetryArmedFor && SameAddress(startUri, retry.Url) ? (armed, startNavigation) : (null, 0);
+    }
+
+    internal static bool SameAddress(string a, string b)
+        => Uri.TryCreate(a, UriKind.Absolute, out var x) && Uri.TryCreate(b, UriKind.Absolute, out var y)
+           && x.Scheme == y.Scheme && string.Equals(x.IdnHost, y.IdnHost, StringComparison.OrdinalIgnoreCase)
+           && x.Port == y.Port && x.PathAndQuery == y.PathAndQuery;   // a name with accents as the engine spells it
+
+    /// <summary>
+    /// Where to go instead when a navigation ends: the www. address, only for the typed site's
+    /// own navigation and only when its name was not found. Null otherwise.
+    /// </summary>
+    internal static string? WwwRetryFor((string Url, string Alternative)? armed, ulong armedNavigation, ulong navigation, bool success, CoreWebView2WebErrorStatus status)
+        => armed is { } retry && armedNavigation != 0 && navigation == armedNavigation && !success
+           && status == CoreWebView2WebErrorStatus.HostNameNotResolved
+            ? retry.Alternative
+            : null;
+
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
+        bool retrying = false;
+        if (WwwRetryFor(_wwwRetry, _wwwRetryNavigation, e.NavigationId, e.IsSuccess, e.WebErrorStatus) is { } www
+            && _webView is { IsDisposed: false } view)
+        {
+            retrying = true;
+            ulong failed = e.NavigationId;
+            var core = Core;
+            DebugLog.Write("Typed address not found; trying its www. address");
+            // Navigating from inside NavigationCompleted invites re-entrancy: hop to the loop.
+            // Only if nothing else has started since (the person pressing Enter on another
+            // address, a page or an agent navigating) and the tab still has the same view.
+            view.BeginInvoke(async () =>
+            {
+                if (_disposed || !ReferenceEquals(Core, core) || _lastNavigationStarted?.Id != failed)
+                    return;
+                // Not going after all: the error the first load held back is said after all.
+                try
+                {
+                    if (!await NavigateAsync(www))
+                    {
+                        DebugLog.Write("www. retry did not go");
+                        AddError($"Page failed to load: {CoreWebView2WebErrorStatus.HostNameNotResolved}");
+                        RaiseUpdated();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    DebugLog.Write("www. retry failed: " + ex.GetType().Name);
+                    AddError($"Page failed to load: {CoreWebView2WebErrorStatus.HostNameNotResolved}");
+                    RaiseUpdated();
+                }
+            });
+        }
+        if (_wwwRetry is not null && e.NavigationId == _wwwRetryNavigation)
+            (_wwwRetry, _wwwRetryNavigation) = (null, 0);   // that navigation is over, retried or not: once only
         if (e.IsSuccess)
         {
             PageLoaded?.Invoke(this, EventArgs.Empty);
@@ -2043,7 +3129,7 @@ public sealed class Tab : ITabHandle, IDisposable
         {
             ShowSignInComplete();
         }
-        else if (e.WebErrorStatus is not (CoreWebView2WebErrorStatus.OperationCanceled
+        else if (!retrying && e.WebErrorStatus is not (CoreWebView2WebErrorStatus.OperationCanceled
                  or CoreWebView2WebErrorStatus.ValidAuthenticationCredentialsRequired))
         {
             AddError($"Page failed to load: {e.WebErrorStatus}");
@@ -2241,6 +3327,20 @@ public sealed class Tab : ITabHandle, IDisposable
         return new InternalPages.OwnPageRefusedException(leaving: !heading);
     }
 
+    /// <summary>
+    /// An account entry was clicked on Google's sign-in page in this tab: the page's address
+    /// (which says the site it is for) and the account. Whether it was the person is the
+    /// window's to decide.
+    /// </summary>
+    internal event EventHandler<(string Url, string Email)>? GoogleAccountChosen;
+
+    /// <summary>
+    /// A code was applied at a checkout on this tab's page (<see cref="Shopping.Checkout.WatchScript"/>),
+    /// cleaned: the page's address and the code. Any page can post this, so it is the window's
+    /// to decide whether to keep it (the person's own tab, the price check on).
+    /// </summary>
+    internal event EventHandler<(string Url, string Code)>? CodeApplied;
+
     private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
         try
@@ -2264,6 +3364,11 @@ public sealed class Tab : ITabHandle, IDisposable
                 AddResourceFailure(message["GERGUR_RES:".Length..]);
             else if (message.StartsWith("GERGUR_EVAL:", StringComparison.Ordinal))
                 CompleteAwaitedScript(message["GERGUR_EVAL:".Length..]);
+            // Only from Google's own sign-in page: any page can post this text.
+            else if (GoogleSignIn.ChoiceFrom(message, e.Source) is { } email)
+                GoogleAccountChosen?.Invoke(this, (e.Source, email));
+            else if (Shopping.Checkout.CodeFrom(message) is { } code)
+                CodeApplied?.Invoke(this, (e.Source, code));
         }
         catch
         {
@@ -2313,11 +3418,17 @@ public sealed class Tab : ITabHandle, IDisposable
             if (tab?.Core is not null)
                 e.NewWindow = tab.Core; // the opener drives navigation; preserves window.open semantics
             else
+            {
                 e.Handled = false;
+                // The engine opens a window of its own, which nothing of ours watches: a
+                // download in it shows the engine's flyout. Written so that can be told apart.
+                DebugLog.WriteAlways($"a new window was left to the engine ({Id}): no view for it");
+            }
         }
-        catch
+        catch (Exception ex)
         {
             e.Handled = false;
+            DebugLog.WriteAlways($"a new window was left to the engine ({Id}): {ex.GetType().Name}");
         }
         finally
         {
@@ -2333,8 +3444,7 @@ public sealed class Tab : ITabHandle, IDisposable
         DebugLog.WriteAlways($"engine process failed ({Id}): {e.ProcessFailedKind}, {e.Reason}, exit {e.ExitCode}");
         Breadcrumbs.Note($"{Id} engine process failed: {e.ProcessFailedKind}");
         // GPU/utility failures recover on their own; only a dead/hung renderer needs us.
-        if (e.ProcessFailedKind is CoreWebView2ProcessFailedKind.RenderProcessExited
-            or CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+        if (e.ProcessFailedKind is CoreWebView2ProcessFailedKind.RenderProcessExited)
         {
             // Not from inside the callback: this disposes the very view that is calling
             // back, and the engine's callbacks are not written for that. And only if it is
@@ -2346,8 +3456,120 @@ public sealed class Tab : ITabHandle, IDisposable
                     Discard();
             });
         }
+        else if (e.ProcessFailedKind is CoreWebView2ProcessFailedKind.RenderProcessUnresponsive
+            && sender is CoreWebView2 hung)
+        {
+            // Not discarded at once. A heavy page on a busy machine may go unresponsive for a
+            // while and then carry on (suspected for Gmail while a game engine compiles, not
+            // reproduced), and throwing it away on the first report would kill it just as it
+            // was about to finish loading.
+            AfterCallback(() => _ = DiscardIfStillHungAsync(hung));
+        }
+        else if (e.ProcessFailedKind is CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+        {
+            Breadcrumbs.Note($"{Id} an unresponsive report arrived with no view to wait on");
+        }
     }
 
+    /// <summary>How long an unresponsive page is left alone before it is asked whether it is there.</summary>
+    internal static readonly TimeSpan HungGrace = TimeSpan.FromSeconds(20);
+
+    /// <summary>How long it has to answer that question.</summary>
+    internal static readonly TimeSpan HungProbe = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// A page the engine reported as not responding, raised with true when it is being waited
+    /// on, and with false when that ends with the page back. Said out loud, because 40 seconds
+    /// of a frozen page with nothing on screen reads as the browser being broken.
+    /// </summary>
+    public event EventHandler<bool>? NotRespondingChanged;
+
+    // The view being waited on. Per view, not per tab: a view rebuilt during the wait and then
+    // hung again is a different page and needs its own.
+    private CoreWebView2? _watchedHung;
+
+    /// <summary>Whether this tab is being waited on as not responding, for a window that takes it over.</summary>
+    internal bool IsWaitingOnPage => _watchedHung is not null;
+
+    /// <summary>
+    /// A page that did not come back and is about to be discarded, so the person can be told it
+    /// was reloaded: that loses what was typed into it, and doing it silently reads as a glitch.
+    /// </summary>
+    public event EventHandler? DiscardedAfterHang;
+
+    internal enum HungVerdict { Gone, Recovered, Hung }
+
+    /// <summary>
+    /// What to make of a page that was reported as not responding: wait, check it is still the
+    /// view that was reported, ask it something, and check again. Apart from the engine, so
+    /// each outcome can be tested. A probe that cannot be issued or fails counts as no answer.
+    /// </summary>
+    internal static async Task<HungVerdict> JudgeHungPageAsync(
+        Func<Task> grace, Func<bool> stillTheSameView, Func<Task<bool>> probe)
+    {
+        await grace();
+        if (!stillTheSameView())
+            return HungVerdict.Gone;   // closed, discarded or rebuilt meanwhile
+        bool answered;
+        try { answered = await probe(); }
+        catch { answered = false; }
+        if (!stillTheSameView())
+            return HungVerdict.Gone;
+        return answered ? HungVerdict.Recovered : HungVerdict.Hung;
+    }
+
+    private async Task DiscardIfStillHungAsync(CoreWebView2 hung)
+    {
+        if (ReferenceEquals(_watchedHung, hung))
+        {
+            Breadcrumbs.Note($"{Id} second report for a page already being waited on");
+            return;
+        }
+        // Queued behind the callback, so the view may be gone by now: nothing to wait on or to say.
+        if (_disposed || _webView is null || !ReferenceEquals(Core, hung))
+        {
+            Breadcrumbs.Note($"{Id} not-responding report for a view that is already gone");
+            return;
+        }
+        _watchedHung = hung;
+        bool said = false;
+        try
+        {
+            Breadcrumbs.Note($"{Id} page not responding, waiting {HungGrace.TotalSeconds:0}s before asking it");
+            said = true;
+            NotRespondingChanged?.Invoke(this, true);
+            var verdict = await JudgeHungPageAsync(
+                () => Task.Delay(HungGrace),
+                () => !_disposed && _webView is not null && ReferenceEquals(Core, hung),
+                // Not asked of a view that is asleep: that would wake it. It counts as no answer, so
+                // a sleeping view the engine reports as unresponsive is discarded after the wait,
+                // as it was at once before: intended.
+                async () => State != TabState.Suspended
+                    && (await WithBudget(hung.ExecuteScriptAsync("1"), HungProbe, "")).InTime);
+            if (verdict != HungVerdict.Hung)
+            {
+                Breadcrumbs.Note($"{Id} page {(verdict == HungVerdict.Recovered ? "answered after all" : "is gone")}; kept");
+                return;
+            }
+            DebugLog.WriteAlways($"a page ({Id}) did not answer for {(HungGrace + HungProbe).TotalSeconds:0}s and was discarded");
+            Breadcrumbs.Note($"{Id} page still not answering, discarding it");
+            DiscardedAfterHang?.Invoke(this, EventArgs.Empty);
+            Discard();
+        }
+        catch (Exception ex)
+        {
+            DebugLog.WriteAlways($"a page that stopped responding could not be checked ({Id}): {ex.Message}");
+        }
+        finally
+        {
+            if (ReferenceEquals(_watchedHung, hung))
+                _watchedHung = null;
+            // Whatever became of the tab: the message is the window's to take down, and it only
+            // takes down its own words.
+            if (said)
+                NotRespondingChanged?.Invoke(this, false);
+        }
+    }
     /// <summary>
     /// Runs something once the engine callback that asked for it has returned. A view must
     /// not be disposed, nor its tab closed, from inside one of its own events: a page that
@@ -2373,6 +3595,7 @@ public sealed class Tab : ITabHandle, IDisposable
 
     private void DetachAndDisposeWebView()
     {
+        _playsBehind = false;
         // The one place every way of losing the view for good goes through: discarded to
         // save memory, closed, or a renderer that died. Nothing is going to load or reply
         // now, so say so rather than leaving every caller to sit out its full timeout,
@@ -2396,6 +3619,7 @@ public sealed class Tab : ITabHandle, IDisposable
     {
         var webView = _webView;
         _webView = null;
+        _watchedHung = null;   // an engine wrapper is not kept past its view
         _committedSource = Url;   // no document now; the address is what a rebuild shows
         _navigationUnderWay = null;
         _ensureLiveTask = null;
@@ -2403,6 +3627,9 @@ public sealed class Tab : ITabHandle, IDisposable
         // Belongs to the engine going away; holding it kept that engine's wrapper alive
         // until the next build.
         _pageCleanupScript = null;
+        // Its event receivers belong to the engine going away too, and so do its frames.
+        Interlocked.Exchange(ref _fedCm, null)?.Dispose();
+        _frames.Clear();
 
         // The pixels went with the view. Leaving this latched meant a tab discarded after
         // fifteen minutes still claimed to have something to photograph, so a screenshot
@@ -2420,6 +3647,9 @@ public sealed class Tab : ITabHandle, IDisposable
         }
         catch { }
     }
+
+    /// <summary>Whether the tab has been closed, for any thread: a sign-in popup closes itself once it is done.</summary>
+    internal bool Closed => Volatile.Read(ref _disposed);
 
     public void Dispose()
     {

@@ -58,6 +58,56 @@ public sealed class DropPageTests
     }
 
     [Fact]
+    public async Task ADroppedConnectionNeverAsksToPairAgainAndARefusedKeyDoes()
+    {
+        // The page told the person to reopen it from the pairing link whenever the PC could not
+        // be reached, so they paired again every time the connection dropped (2026-11-23). The
+        // page's own script, run under node against stand-ins (DropPage.harness.js).
+        var script = Regex.Match(DropPage.Html, @"<script>([\s\S]*?)</script>").Groups[1].Value;
+        Assert.NotEmpty(script);
+        string dir = Path.Combine(Path.GetTempPath(), "gergur-tests", "droppage-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string file = Path.Combine(dir, "page.js");
+            File.WriteAllText(file, script);
+            var start = new System.Diagnostics.ProcessStartInfo("node") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+            start.ArgumentList.Add(Path.Combine(Root(), "src", "Gergur.Tests", "DropPage.harness.js"));
+            start.ArgumentList.Add(file);
+            using var node = System.Diagnostics.Process.Start(start) ?? throw new InvalidOperationException("node did not start (it is needed by the checks)");
+            var output = node.StandardOutput.ReadToEndAsync();
+            var errors = node.StandardError.ReadToEndAsync();
+            using (var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
+            {
+                try
+                {
+                    await node.WaitForExitAsync(limit.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    node.Kill(entireProcessTree: true);
+                    Assert.Fail("the harness did not finish in 30 seconds");
+                }
+            }
+            string said = await output + await errors;
+            Assert.True(node.ExitCode == 0, said);
+            Assert.Contains("all passed", said);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private static string Root()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "CLAUDE.md")))
+            dir = dir.Parent;
+        return dir?.FullName ?? throw new InvalidOperationException("repo root not found");
+    }
+
+    [Fact]
     public void TheSetupPageCarriesTheAddressToPasteIntoShortcuts()
     {
         string page = DropPage.Setup(Key, "192.168.0.20", 24003);
@@ -94,7 +144,7 @@ public sealed class DropPageTests
     {
         // The list is hidden until something renders, and the status line clears itself
         // after a couple of seconds, so a wrong or stale key used to leave a blank page.
-        Assert.Contains("empty.textContent = why", DropPage.Html);
+        Assert.Contains("empty.textContent = unpaired ? why", DropPage.Html);
         Assert.Contains("empty.hidden = false", DropPage.Html);
         // And the ordinary wording goes back when a load succeeds.
         Assert.Contains("empty.textContent = \"Nothing here yet.\"", DropPage.Html);

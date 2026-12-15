@@ -17,7 +17,7 @@ namespace Gergur.App;
 /// logged-in session this browser holds, and its whole security boundary is that it
 /// listens on loopback behind a token. A handful of settings can move that boundary or
 /// give away the credential to the one listener that reaches past it, so those are read
-/// and written from the settings window and nowhere else.
+/// and written from the settings page (gergur://settings) and nowhere else.
 /// </summary>
 internal static class SettingsPatch
 {
@@ -45,7 +45,7 @@ internal static class SettingsPatch
     /// what this API can reach, and whether that outlives the agent that changed it.
     /// Every one of these is persisted and in force at the next launch, long after the
     /// session that asked is gone, and none of them shows up anywhere a person would
-    /// notice. So they are changed from the settings window, where somebody is looking
+    /// notice. So they are changed from the settings page, where somebody is looking
     /// at what they typed. Refused out loud rather than quietly dropped.
     /// </summary>
     public static readonly IReadOnlySet<string> DialogOnly = new HashSet<string>(StringComparer.Ordinal)
@@ -60,6 +60,12 @@ internal static class SettingsPatch
         nameof(Settings.ExtraBrowserArguments),
         // The renderer sandbox boundary. Off, it stays off for every future session.
         nameof(Settings.DisableSiteIsolation),
+        // Sends the names of artists the person plays to another company, long after the agent has gone.
+        nameof(Settings.BuildSongLibrary),
+        // Sends a fingerprint of whatever a tab plays to Shazam.
+        nameof(Settings.ShazamSongs),
+        // Hands every shop page the person looks at to another program, which keeps it.
+        nameof(Settings.PriceCheck),
         // Whether traffic goes through the tunnel, which profile, and what skips it.
         // "VpnBypassHosts": "*" sends everything around it while GET /settings still
         // reports the vpn as on and the status bar still shows it, so the browser would
@@ -77,6 +83,12 @@ internal static class SettingsPatch
         // server, and it outlives the agent that set it by surviving restarts. The
         // validation stays for the crash it prevents in hand-edited files.
         nameof(Settings.SearchUrlTemplate),
+        // Sites where requests are not blocked and ads are not taken out. An agent that adds
+        // one weakens the blocker for every later launch, and nothing shows it but this list.
+        nameof(Settings.RelaxedSites),
+        // An extension that runs in every page of every session, and the blocker with it.
+        // Turning it off weakens the blocker for every later launch; it is the person's.
+        nameof(Settings.UBlockLite),
     };
 
     /// <summary>The values a setting spelled as a string is allowed to take.</summary>
@@ -89,18 +101,26 @@ internal static class SettingsPatch
     /// <summary>
     /// What a number setting may be. A type check alone lets through a port of 0, which
     /// persists and locks this API out of itself until somebody hand-edits the json, and
-    /// a sleep timer of -5, which is not a state any part of this was written for.
+    /// a scavenger size of -5, which is not a state any part of this was written for.
     /// </summary>
     private static readonly Dictionary<string, (int Low, int High)> Range = new(StringComparer.Ordinal)
     {
-        [nameof(Settings.SuspendAfterMinutes)] = (1, 1440),
-        [nameof(Settings.DiscardAfterMinutes)] = (2, 1440),
-        [nameof(Settings.SleepAllWhenBackgroundedMinutes)] = (0, 1440),
         [nameof(Settings.V8ScavengerMaxMb)] = (0, 4096),
+        // Refused over the API anyway (DialogOnly); here for the settings page, where a port
+        // of 0 or one only an administrator can listen on would stop the listener starting.
+        [nameof(Settings.VpnLocalPort)] = (1024, 65535),
+        [nameof(Settings.AgentServerPort)] = (1024, 65535),
+        [nameof(Settings.DropPort)] = (1024, 65535),
     };
 
+    /// <summary>The range a number setting must fall in, or null for any whole number.</summary>
+    internal static (int Low, int High)? RangeOf(string name) => Range.TryGetValue(name, out var range) ? range : null;
+
+    /// <summary>The values a setting spelled as a string may take, or null for any text.</summary>
+    internal static string[]? ChoicesOf(string name) => Allowed.TryGetValue(name, out var allowed) ? allowed : null;
+
     /// <summary>Every writable setting, by the name it has in the json file.</summary>
-    private static IEnumerable<PropertyInfo> Writable()
+    internal static IEnumerable<PropertyInfo> Writable()
         => typeof(Settings)
             .GetProperties(BindingFlags.Public | BindingFlags.Instance)
             .Where(p => p.CanRead && p.CanWrite && p.GetCustomAttribute<JsonIgnoreAttribute>() is null);
@@ -156,7 +176,7 @@ internal static class SettingsPatch
             }
 
             if (DialogOnly.Contains(property.Name))
-                return $"{property.Name} is changed from the settings window only";
+                return $"{property.Name} is changed from the settings page (gergur://settings) only, where a person is looking at it";
 
             object? value = Read(field.Value, property.PropertyType);
             if (value is null)
@@ -174,16 +194,6 @@ internal static class SettingsPatch
         foreach (var (property, value) in pending)
             property.SetValue(proposed, value);
 
-        // Only when this patch actually moves one of them. Judging the pair on the whole
-        // resulting state meant a settings file that already held a bad pair, which the
-        // settings window can still produce, made every unrelated patch fail: turning the
-        // blocklist off came back as a complaint about DiscardAfterMinutes, and an unknown
-        // name came back as that instead of being reported as unknown.
-        bool touchesTimers = pending.Any(p =>
-            p.Property.Name is nameof(Settings.SuspendAfterMinutes) or nameof(Settings.DiscardAfterMinutes));
-        if (touchesTimers && RefuseTogether(proposed) is { } together)
-            return together;
-
         foreach (var (property, value) in pending)
         {
             property.SetValue(settings, value);
@@ -196,7 +206,7 @@ internal static class SettingsPatch
     }
 
     /// <summary>Why this value is not allowed, or null when it is.</summary>
-    private static string? Refuse(string name, object value)
+    internal static string? Refuse(string name, object value)
     {
         if (value is int number && Range.TryGetValue(name, out var range)
             && (number < range.Low || number > range.High))
@@ -209,21 +219,7 @@ internal static class SettingsPatch
         return null;
     }
 
-    /// <summary>
-    /// Refusals that need more than one value to judge.
-    ///
-    /// Each setting is checked on its own above, which cannot catch a pair that is fine
-    /// apart and nonsense together: discarding a tab before it has ever been suspended
-    /// skips the cheap half of the memory policy entirely, and nothing downstream would
-    /// report it as anything other than tabs behaving oddly.
-    /// </summary>
-    private static string? RefuseTogether(Settings settings)
-        => settings.DiscardAfterMinutes <= settings.SuspendAfterMinutes
-            ? $"{nameof(Settings.DiscardAfterMinutes)} has to be more than "
-                + $"{nameof(Settings.SuspendAfterMinutes)}, or a tab is discarded before it ever sleeps"
-            : null;
-
-    private static object? Read(JsonElement value, Type type)
+    internal static object? Read(JsonElement value, Type type)
     {
         if (type == typeof(bool))
             return value.ValueKind switch
@@ -241,7 +237,7 @@ internal static class SettingsPatch
         return null;
     }
 
-    private static string Describe(Type type)
+    internal static string Describe(Type type)
         => type == typeof(bool) ? "true or false"
         : type == typeof(int) ? "a whole number"
         : type == typeof(string) ? "a string"

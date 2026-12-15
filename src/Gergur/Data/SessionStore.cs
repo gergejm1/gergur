@@ -3,7 +3,8 @@ using Gergur.App;
 
 namespace Gergur.Data;
 
-public sealed record SessionTab(string Url, string Title);
+/// <summary>A saved tab. <paramref name="Profile"/> is its browser profile's id, null for the default one (and in files from before profiles).</summary>
+public sealed record SessionTab(string Url, string Title, string? Profile = null);
 public sealed record SessionWindow(List<SessionTab> Tabs, int ActiveIndex);
 
 /// <summary>

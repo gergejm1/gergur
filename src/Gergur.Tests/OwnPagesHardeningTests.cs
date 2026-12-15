@@ -59,6 +59,8 @@ public sealed class OwnPagesHardeningTests : IDisposable
             ["history.html"] = Page.History,
             ["downloads.html"] = Page.Downloads,
             ["bookmarks.html"] = Page.Bookmarks,
+            ["settings.html"] = Page.Settings,
+            ["agents.html"] = Page.Agents,
         };
         // Every op-shaped string literal, not only the ones written straight into a call: the
         // downloads page passes open, showInFolder and cancel through a variable. And "open",
@@ -67,7 +69,7 @@ public sealed class OwnPagesHardeningTests : IDisposable
         foreach (var (file, page) in pages)
         {
             string source = File.ReadAllText(FindSource("src", "Gergur", "Assets", file));
-            foreach (Match literal in Regex.Matches(source, @"[""'`]((?:history|bookmarks|downloads)\.(?!html\b|css\b|js\b)[A-Za-z]+)[""'`]"))
+            foreach (Match literal in Regex.Matches(source, @"[""'`]((?:history|bookmarks|downloads|settings|agents)\.(?!html\b|css\b|js\b)[A-Za-z]+)[""'`]"))
                 ops.Add((page, literal.Groups[1].Value));
             ops.Add((page, "open"));
         }
@@ -306,7 +308,9 @@ public sealed class OwnPagesHardeningTests : IDisposable
         var list = Ask(Page.Bookmarks, new { id = 2, op = "bookmarks.list", args = new { } },
             new InternalPages.Services(new HistoryStore(Path.Combine(_dir, "h.jsonl")), store, new DownloadManager(), (_, _) => { }));
         Assert.False(list.GetProperty("ok").GetBoolean());
-        Assert.Contains(BookmarkStore.WhatToDo, list.GetProperty("error").GetString());
+        // What to do, naming this file, since each profile has its own.
+        Assert.Contains(BookmarkStore.WhatToDo.Replace("rename it", $"rename {store.FileName}"), list.GetProperty("error").GetString());
+        Assert.StartsWith($"{store.FileName} could not be read", list.GetProperty("error").GetString());
 
         // The same file, readable at the next start, loads and takes changes as it always did.
         var next = new BookmarkStore(path);
@@ -446,9 +450,20 @@ public sealed class OwnPagesWiringTests
         Assert.Contains("OpenedByAgent = true", Body(form, "internal static async Task<MainForm> OpenWindowAsync("));
         Assert.Contains("ClaimForPerson()", Body(form, "internal static void OpenExternalUrl("));
         Assert.Contains("ClaimForPerson()", Body(form, "internal async Task AdoptTabAsync("));
-        Assert.Matches(@"TabClicked \+= async \(_, tab\) => \{ ClaimForPerson\(\);", form);
+        // Clicking between an agent's tabs is looking at its work, not taking the window over.
+        Assert.Matches(@"TabClicked \+= async \(_, tab\) => \{ await ActivateTabAsync\(tab\); \};", form);
         Assert.Matches(@"NewTabClicked \+= \(_, _\) => \{ ClaimForPerson\(\);", form);
-        Assert.Matches(@"NavigationRequested \+= async \(_, url\) => \{ ClaimForPerson\(\);", form);
+        Assert.Matches(@"NavigationRequested \+= async \(_, url\) =>\s*\{\s*ClaimForPerson\(\);", form);
+        // The routes only a person takes, now that a tab click no longer claims.
+        Assert.Contains("ClaimForPerson()", Body(form, "private async Task OpenBookmarkAsync("));
+        Assert.Contains("url => { ClaimForPerson(); _ = NavigateActiveAsync(url); },", form);   // history panel
+        Assert.Contains("OpenUrl: url => { ClaimForPerson(); _ = NewTabAsync(url); },", form);  // phone panel
+        Assert.Contains("\"New tab\", \"Ctrl+T\", () => { ClaimForPerson(); _ = NewTabAsync(); }", form);
+        Assert.Contains("\"Reopen closed tab\", \"Ctrl+Shift+T\", () => { ClaimForPerson(); _ = ReopenClosedTabAsync(); }", form);
+        Assert.Contains("item.Click += (_, _) => { ClaimForPerson(); _ = NavigateActiveAsync(url); };", form);   // bookmarks submenu
+        Assert.Contains("new DropForm(_session.Drop, url => { ClaimForPerson(); _ = NewTabAsync(url); });", form);
+        // A link from another app goes to the person's own window, not an agent's they looked at.
+        Assert.Contains("session.WindowForPersonsLink()", Body(form, "internal static void OpenExternalUrl("));
         Assert.Contains("_form.ClaimForPerson()", Body(Code("src", "Gergur", "UI", "ShortcutRouter.cs"), "public bool Handle(Keys keyData)"));
     }
 
@@ -470,7 +485,7 @@ public sealed class OwnPagesWiringTests
     public void ADownloadOnlyTabIsSetAsideAndLaterOnesExtendIt()
     {
         string form = Code("src", "Gergur", "UI", "MainForm.cs");
-        string wiring = Body(form, "tab.DownloadStarted += (_, operation) =>");
+        string wiring = Body(form, "tab.DownloadStarted += (source, operation) =>");
         Assert.Contains("SetAsideAsync(tab, finished.Task)", wiring);
         Assert.Contains("manager.IsSetAside(tab)", wiring);
     }
@@ -553,10 +568,10 @@ public sealed class OwnPagesWiringTests
         Assert.Contains("SayBookmarkNotSaved(ex, ", Body(form, "public void ToggleBookmark("));
         Assert.Contains("SayBookmarkNotSaved(ex, ", Body(form, "_bookmarksBar.RemoveRequested += (_, url) =>"));
         string say = Body(form, "private void SayBookmarkNotSaved(");
-        Assert.Contains("ex is not BookmarkStore.UnreadableException", say);
+        Assert.Contains("ex is not BookmarkStore.UnreadableException unreadable", say);
         Assert.Contains("MessageBox.Show(this, ex.Message", say);
-        // Once a run: the flag is checked, then set, before the box.
-        Assert.Matches(@"if \(_toldBookmarksUnreadable\)\s*return;\s*_toldBookmarksUnreadable = true;\s*MessageBox\.Show", say);
+        // Once a run for each file: noted, and only a file not told of yet gets the box.
+        Assert.Matches(@"if \(!_toldBookmarksUnreadable\.Add\(unreadable\.FileName\)\)\s*return;\s*MessageBox\.Show", say);
     }
 
     [Fact]

@@ -36,4 +36,20 @@ public static class MenuPlacement
 
         return new Point(x, y);
     }
+
+    /// <summary>
+    /// The top-left corner for a menu opened at <paramref name="point"/> (a right-click),
+    /// kept inside <paramref name="screen"/>: to the right of and below the point where it
+    /// fits, else to its left or above, never slid onto the next monitor.
+    /// </summary>
+    public static Point AtPoint(Point point, Size menu, Rectangle screen)
+    {
+        int x = point.X + menu.Width <= screen.Right ? point.X : point.X - menu.Width;
+        x = Math.Clamp(x, screen.Left, Math.Max(screen.Left, screen.Right - menu.Width));
+
+        int y = point.Y + menu.Height <= screen.Bottom ? point.Y : point.Y - menu.Height;
+        y = Math.Clamp(y, screen.Top, Math.Max(screen.Top, screen.Bottom - menu.Height));
+
+        return new Point(x, y);
+    }
 }

@@ -355,6 +355,120 @@
         ];
         downloads.forEach(describe);
 
+        // A few of each kind the settings page draws, in the shape the browser describes them.
+        function setting(name, label, description, kind, value, extra) {
+            return Object.assign({ name: name, label: label, description: description, kind: kind, value: value,
+                choices: null, min: null, max: null, restart: false, caution: false }, extra || {});
+        }
+        var settings = {
+            sections: [
+                { title: "Browsing", items: [
+                    setting("SearchUrlTemplate", "Search URL template", "Where a non-url address-bar entry goes. {0} is replaced with the query.", "text", "https://www.google.com/search?q={0}"),
+                    setting("ShowBookmarksBar", "Show bookmarks bar", "The strip of bookmarks under the address bar. Ctrl+Shift+B shows or hides it.", "bool", true),
+                ] },
+                { title: "Privacy and blocking", items: [
+                    setting("TrackingPrevention", "Tracking prevention", "Engine-level tracking prevention. Applies at once, open tabs included.", "choice", "Strict", { choices: ["None", "Basic", "Balanced", "Strict"] }),
+                    setting("BlocklistEnabled", "Ad and tracker blocking", "The hosts-file blocklist enforced on the request hot path. Applies immediately.", "bool", true),
+                    setting("RelaxedSites", "Sites with blocking relaxed", "Sites, separated by semicolons, where requests are not blocked.", "text", "youtube.com"),
+                ] },
+                { title: "VPN", items: [
+                    setting("VpnEnabled", "VPN enabled", "Routes engine traffic and DNS through the local tunnel.", "bool", false, { restart: true }),
+                    setting("VpnProfile", "Profile", "Which WireGuard profile the tunnel uses.", "choice", "", { choices: ["", "Cloudflare WARP", "Sweden"] }),
+                ] },
+                { title: "Phone drop", items: [
+                    setting("DropEnabled", "Phone drop enabled", "Serves a small page on your local network so a paired phone can send and receive links, messages and files.", "phone", false),
+                    setting("DropPort", "Phone drop port", "", "int", 24003, { restart: true, min: 1024, max: 65535 }),
+                    setting("DropKey", "Pairing key", "Every phone request must carry this. Change it to revoke a phone that has the link.", "key", true),
+                ] },
+                { title: "Engine", items: [
+                    setting("DisableSiteIsolation", "Disable site isolation", "Trades process isolation for fewer processes.", "bool", false, { restart: true, caution: true }),
+                    setting("V8ScavengerMaxMb", "V8 scavenger max new space (MB)", "0 leaves the engine default.", "int", 0, { restart: true, min: 0, max: 4096 }),
+                ] },
+            ],
+            restartPending: [],
+            notSaving: null,
+            googleAccounts: [
+                { site: "example.com", email: "person.a@example.com" },
+                { site: "shop.example.org", email: "person.b@example.com", namedBy: "Claude Code" },
+            ],
+            googleAccountsUnreadable: false,
+            profiles: [
+                { id: "p-0000000a", name: "Work", color: "#1A73E8", tabs: 2 },
+            ],
+            profilesUnreadable: false,
+            profileColors: ["#E8710A", "#1A73E8", "#188038", "#D93025", "#9334E6", "#F9AB00", "#007B83", "#C5221F"],
+            profileNameMax: 30,
+        };
+        var settingsAtStart = copy(settings);
+
+        function settingNamed(name) {
+            var found = null;
+            settings.sections.forEach(function (sec) { sec.items.forEach(function (i) { if (i.name === name) found = i; }); });
+            return found;
+        }
+
+        function pendingRestart() {
+            var names = [];
+            settings.sections.forEach(function (sec, a) {
+                sec.items.forEach(function (i, b) {
+                    if (i.restart && JSON.stringify(i.value) !== JSON.stringify(settingsAtStart.sections[a].items[b].value)) names.push(i.label);
+                });
+            });
+            return names;
+        }
+
+        var agents = [
+            {
+                key: "mcp:demo1", name: "Claude Code", kind: "MCP", task: "Uploading the 2.4 build to App Store Connect",
+                active: true, firstSeenUtc: iso(started - 1000 * 60 * 42), lastSeenUtc: iso(started - 4000), actionCount: 37,
+                recent: [
+                    { atUtc: iso(started - 4000), text: "Clicked in t12", tabId: "t12" },
+                    { atUtc: iso(started - 9000), text: "Typed in t12", tabId: "t12" },
+                    { atUtc: iso(started - 15000), text: "Took a screenshot in t12", tabId: "t12" },
+                    { atUtc: iso(started - 60000), text: "Went to appstoreconnect.apple.com in t12", tabId: "t12" },
+                    { atUtc: iso(started - 65000), text: "Said what it is doing", tabId: null },
+                    { atUtc: iso(started - 70000), text: "Opened a window", tabId: null },
+                ],
+                tabs: [
+                    { id: "t12", title: "App Store Connect", url: "https://appstoreconnect.apple.com/apps", hidden: true, agentWindow: true, asleep: false },
+                    { id: "t13", title: "Release notes draft", url: "https://docs.example.com/notes", hidden: true, agentWindow: true, asleep: true },
+                ],
+            },
+            {
+                key: "name:script", name: "Price watcher", kind: "API", task: null,
+                active: false, firstSeenUtc: iso(started - 1000 * 60 * 60 * 3), lastSeenUtc: iso(started - 1000 * 60 * 18), actionCount: 4,
+                recent: [
+                    { atUtc: iso(started - 1000 * 60 * 18), text: "Read the page in t4", tabId: "t4" },
+                    { atUtc: iso(started - 1000 * 60 * 19), text: "Opened example.com", tabId: "t4" },
+                ],
+                tabs: [
+                    { id: "t4", title: "Example Store: Headphones", url: "https://example.com/headphones", hidden: false, agentWindow: false, asleep: false },
+                ],
+            },
+        ];
+
+        function agentTab(args) {
+            var id = text(args, "tabId");
+            var found = null;
+            agents.forEach(function (a) { a.tabs.forEach(function (t) { if (t.id === id) found = t; }); });
+            if (!found) throw refusal("No agent has worked in that tab.");
+            return found;
+        }
+
+        /** A picture to stand in for a tab: its title on a band of its own colour. */
+        function demoPicture(tab) {
+            var hue = hueOf(tab.url);
+            var svg = "<svg xmlns='http://www.w3.org/2000/svg' width='560' height='315'>"
+                + "<rect width='560' height='315' fill='hsl(" + hue + ",30%,92%)'/>"
+                + "<rect width='560' height='48' fill='hsl(" + hue + ",45%,40%)'/>"
+                + "<rect x='32' y='84' width='300' height='22' rx='4' fill='hsl(" + hue + ",20%,70%)'/>"
+                + "<rect x='32' y='124' width='460' height='12' rx='3' fill='hsl(" + hue + ",15%,80%)'/>"
+                + "<rect x='32' y='148' width='420' height='12' rx='3' fill='hsl(" + hue + ",15%,80%)'/>"
+                + "<rect x='32' y='196' width='140' height='36' rx='8' fill='hsl(" + hue + ",60%,50%)'/>"
+                + "</svg>";
+            return "data:image/svg+xml," + encodeURIComponent(svg);
+        }
+
         var ticker = null;
 
         function describe(d) {
@@ -486,6 +600,88 @@
                     downloads = downloads.filter(function (d) { return d.state === "inProgress"; });
                     changed("downloads");
                     return {};
+                case "settings.list":
+                    settings.restartPending = pendingRestart();
+                    return settings;
+                case "settings.set": {
+                    var item = settingNamed(text(args, "name"));
+                    if (!item) throw refusal("there is no setting called " + args.name);
+                    if (item.kind === "phone" || item.kind === "key") throw refusal(item.name + " is changed with its own button");
+                    var v = args.value;
+                    var ok = item.kind === "bool" ? typeof v === "boolean"
+                        : item.kind === "int" ? typeof v === "number" && Math.floor(v) === v
+                        : typeof v === "string";
+                    if (!ok) throw refusal(item.name + " expects " + (item.kind === "bool" ? "true or false" : item.kind === "int" ? "a whole number" : "a string"));
+                    if (item.kind === "int" && item.min !== null && (v < item.min || v > item.max))
+                        throw refusal(item.name + " expects a whole number from " + item.min + " to " + item.max);
+                    if (item.kind === "choice" && item.choices.indexOf(v) === -1)
+                        throw refusal(item.name + " expects one of " + item.choices.join(", "));
+                    if (item.name === "SearchUrlTemplate" && (v.indexOf("{0}") === -1 || !/^https?:\/\//.test(v)))
+                        throw refusal("The search url needs to be an http or https address with {0} where the search terms go");
+                    item.value = typeof v === "string" ? v.trim() : v;
+                    return { value: item.value, saved: true, problem: null, restartPending: pendingRestart() };
+                }
+                case "settings.togglePhone": {
+                    var phone = settingNamed("DropEnabled");
+                    phone.value = !phone.value;
+                    changed("settings");
+                    return {};
+                }
+                case "settings.newPairingKey":
+                case "settings.showPairing":
+                case "settings.restart":
+                    return {};
+                case "settings.forgetGoogleAccount": {
+                    var site = text(args, "site");
+                    var before = settings.googleAccounts.length;
+                    settings.googleAccounts = settings.googleAccounts.filter(function (a) { return a.site !== site; });
+                    if (settings.googleAccounts.length === before) throw refusal("No Google account is remembered for " + site + ".");
+                    return {};
+                }
+                case "settings.forgetGoogleAccounts":
+                    settings.googleAccounts = [];
+                    return {};
+                case "settings.addProfile": {
+                    var newName = text(args, "name").trim();
+                    if (!newName) throw refusal("A profile needs a name.");
+                    if (settings.profiles.some(function (p) { return p.name.toLowerCase() === newName.toLowerCase(); })) throw refusal("There is already a profile called " + newName + ".");
+                    settings.profiles.push({ id: "p-" + ("0000000" + (settings.profiles.length + 11).toString(16)).slice(-8), name: newName, color: settings.profileColors[settings.profiles.length % 8], tabs: 0 });
+                    return {};
+                }
+                case "settings.renameProfile":
+                case "settings.recolorProfile":
+                case "settings.deleteProfile": {
+                    var pid = text(args, "id");
+                    var at = settings.profiles.findIndex(function (p) { return p.id === pid; });
+                    if (at < 0) throw refusal("There is no such profile.");
+                    if (op === "settings.deleteProfile") settings.profiles.splice(at, 1);
+                    else if (op === "settings.renameProfile") settings.profiles[at].name = text(args, "name").trim();
+                    else settings.profiles[at].color = text(args, "color");
+                    return {};
+                }
+                case "agents.list":
+                    return { apiLine: "Agent API on 127.0.0.1:24002 \u00b7 token protected", nowUtc: iso(options.now ? options.now() : Date.now()), agents: agents };
+                case "agents.show": {
+                    var shown = agentTab(args);
+                    shown.hidden = false;
+                    changed("agents");
+                    return {};
+                }
+                case "agents.hide": {
+                    var hiding = agentTab(args);
+                    if (!hiding.agentWindow) throw refusal("That tab is in one of your own windows, which are never hidden.");
+                    hiding.hidden = true;
+                    changed("agents");
+                    return {};
+                }
+                case "agents.devtools":
+                    agentTab(args);
+                    return {};
+                case "agents.snapshot": {
+                    var pictured = agentTab(args);
+                    push({ event: "snapshot", tabId: pictured.id, image: pictured.asleep ? null : demoPicture(pictured) });
+                    return {};
+                }
                 default:
                     throw refusal("there is no " + op);
             }
