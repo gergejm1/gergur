@@ -564,7 +564,7 @@ public sealed class SongRecognizerTests : IDisposable
         Assert.NotNull(found);
         Assert.Equal("B", found.Song?.Title);
         Assert.Equal(2, found.Known);
-        Assert.Equal(SongAnswer.Of(found, growing: true), new SongAnswer("B", "Band", false));
+        Assert.Equal(new SongAnswer("B", "Band", false) { Artist = "Band", Source = "Library guess", Query = "B Band" }, SongAnswer.Of(found, growing: true));
     }
 
     [Fact]
@@ -813,7 +813,13 @@ public sealed class SongRecognizerTests : IDisposable
     public void TheAnswerSaysWhatGergurKnows()
     {
         var song = new LearnedSong(1, "youtube:a", "Song", "", "youtube.com", DateTime.UtcNow, 30);
-        Assert.Equal(new SongAnswer("Song", "youtube.com", false), SongAnswer.Of(new Identification(song, 40, 2, 3), true));
+        Assert.Equal(new SongAnswer("Song", "youtube.com", false) { Source = "Library guess", Query = "Song" }, SongAnswer.Of(new Identification(song, 40, 2, 3), true));
+        Assert.Equal("By Shazam", SongAnswer.Of(new Identification(song, 1000, 0, 0) { ByShazam = true }, true).Source);
+        Assert.Equal("From the page's title", SongAnswer.Of(new Identification(song, 0, 0, 0) { FromPage = true }, true).Source);
+        Assert.Null(SongAnswer.Of(new Identification(null, 0, 0, 0) { ByShazam = true }, true).Query);
+        Assert.Equal("By Shazam, heard on youtube.com", SongAnswer.SourceLine("By Shazam", "Heard on youtube.com"));
+        Assert.Equal("Heard on x", SongAnswer.SourceLine("", "Heard on x"));
+        Assert.Equal("https://www.youtube.com/results?search_query=Get%20Lucky%20Daft%20Punk%20%26%20co", SongAnswer.YouTubeSearch("Get Lucky Daft Punk & co"));
         Assert.Equal("Its song library is still filling up.", SongAnswer.Of(new Identification(null, 0, 0, 0), true).Detail);
         Assert.Equal("Its song library is off in the settings.", SongAnswer.Of(new Identification(null, 0, 0, 0), false).Detail);
         Assert.Equal("Checked 1 song; more are being added.", SongAnswer.Of(new Identification(null, 4, 2, 1), true).Detail);
@@ -827,8 +833,8 @@ public sealed class SongRecognizerTests : IDisposable
     {
         string source = File.ReadAllText(Path.Combine(RepoRoot(), "src", "Gergur", "UI", "MainForm.cs"));
         // A button of its own on the toolbar, beside the phone drop, in every window.
-        Assert.Contains("[_menuButton, _agentsButton, _phoneButton, _songButton, _bookmarkButton, _downloadsButton]", source);
-        Assert.Contains("[_menuButton, _phoneButton, _songButton, _bookmarkButton, _downloadsButton]", source);
+        Assert.Contains("[_menuButton, _profileButton, _agentsButton, _phoneButton, _songButton, .. price, _bookmarkButton, _downloadsButton]", source);
+        Assert.Contains("[_menuButton, _profileButton, _phoneButton, _songButton, .. price, _bookmarkButton, _downloadsButton]", source);
         Assert.Contains("_songButton.Click += (_, _) => ToggleSongPanel();", source);
         // Opening the panel listens; the tab is whichever of the person's tabs makes sound, any site.
         int toggle = source.IndexOf("private void ToggleSongPanel()", StringComparison.Ordinal);
@@ -838,7 +844,7 @@ public sealed class SongRecognizerTests : IDisposable
         Assert.Contains("panel.SetAnswer(SongAnswer.NothingPlaying, \"\");", source);
         // Every other panel closes it, as it closes them, and a download does not open over it.
         Assert.Equal(8, System.Text.RegularExpressions.Regex.Matches(source, @"_songPanel\?\.Dismiss\(\);").Count);
-        Assert.Contains("|| _songPanel is { Visible: true })", source);
+        Assert.Contains("|| _songPanel is { Visible: true } ||", source);
         // The busy flag is set and cleared around everything that can throw, so a failure never
         // leaves the button doing nothing for good.
         int listen = source.IndexOf("private async Task ListenForSongAsync()", StringComparison.Ordinal);
@@ -852,6 +858,69 @@ public sealed class SongRecognizerTests : IDisposable
     }
 
     [Fact]
+    public void ListeningPulsesAndOnlyWhileItListens()
+    {
+        // Rings go out from the microphone, strongest as they leave it, a second half a beat behind.
+        Assert.Equal(0.0, SongPulse.Phase(0));
+        Assert.Equal(0.5, SongPulse.Phase(SongPulse.BeatMs / 2));
+        Assert.Equal(0.0, SongPulse.Phase(SongPulse.BeatMs * 3));
+        Assert.Equal(0.5, SongPulse.Phase(0, ring: 1));
+        Assert.Equal(170, SongPulse.Alpha(0));
+        Assert.Equal(0, SongPulse.Alpha(1));
+        Assert.True(SongPulse.Alpha(0.25) > SongPulse.Alpha(0.75));
+
+        // The toolbar microphone: lit at the start of a beat, half way to plain at its middle, never plain.
+        var lit = Color.FromArgb(200, 40, 60);
+        var plain = Color.FromArgb(240, 240, 240);
+        Assert.Equal(lit, SongPulse.ButtonColor(0, lit, plain));
+        Assert.Equal(Color.FromArgb(220, 140, 150), SongPulse.ButtonColor(SongPulse.BeatMs / 2, lit, plain));
+
+        Assert.True(SongPulse.Runs(visible: true, busy: true, motion: true));
+        Assert.False(SongPulse.Runs(visible: false, busy: true, motion: true));
+        Assert.False(SongPulse.Runs(visible: true, busy: false, motion: true));
+        Assert.False(SongPulse.Runs(visible: true, busy: true, motion: false));
+
+        // Taken down, the panel stops drawing but nothing it was given is lost; an answer stops the rings.
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                using var panel = new SongFlyout(() => { }, _ => { });
+                Assert.False(panel.Pulsing);   // never shown
+                panel.SetAnswer(new SongAnswer("Despacito", "Luis Fonsi", false), "Heard on tiktok.com");
+                Assert.False(panel.Pulsing);
+                Assert.Equal("Despacito", panel.Answer.Headline);
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        Assert.Null(failure);
+    }
+
+    [Fact]
+    public void ClosingTheSongPanelNeitherStopsNorRestartsAListen()
+    {
+        string source = File.ReadAllText(Path.Combine(RepoRoot(), "src", "Gergur", "UI", "MainForm.cs"));
+        int toggle = source.IndexOf("private void ToggleSongPanel()", StringComparison.Ordinal);
+        int end = source.IndexOf("private bool SongAnswerWaiting", toggle, StringComparison.Ordinal);
+        string body = source[toggle..end];
+        // Opening while it listens shows it listening and asks nothing new (ListenForSongAsync returns while _identifying).
+        Assert.Contains("if (!_identifying && !answerWaiting)", body, StringComparison.Ordinal);
+        // An answer that came with the panel down is shown, not thrown away by listening again.
+        Assert.Contains("if (!answerWaiting)\n            _ = ListenForSongAsync();", body.Replace("\r", ""), StringComparison.Ordinal);
+        // Taking the panel down touches no listen.
+        Assert.DoesNotContain("Cancel", body, StringComparison.Ordinal);
+        int listen = source.IndexOf("private async Task ListenForSongAsync()", StringComparison.Ordinal);
+        Assert.Contains("SongAnswerWaiting = true;", source[listen..], StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void TheSongPanelShowsWhatItIsDoing()
     {
         Exception? failure = null;
@@ -860,7 +929,7 @@ public sealed class SongRecognizerTests : IDisposable
             try
             {
                 int asked = 0;
-                using var panel = new SongFlyout(() => asked++);
+                using var panel = new SongFlyout(() => asked++, _ => { });
                 Assert.Equal(SongAnswer.Listening, panel.Answer);
                 panel.SetAnswer(SongAnswer.NothingPlaying, "");
                 Assert.Equal("Nothing is playing in Gergur", panel.Answer.Headline);
@@ -911,5 +980,463 @@ public sealed class SongRecognizerTests : IDisposable
         while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "CLAUDE.md")))
             dir = dir.Parent;
         return dir?.FullName ?? throw new DirectoryNotFoundException("repo root");
+    }
+
+    // Shazam, through SongRec (Music/Shazam.cs): asked first, the library only its stand-in.
+
+    private sealed class FakeShazam(Func<short[], ShazamAnswer?> answer, bool ready = true) : ISongService
+    {
+        public List<int> Asked { get; } = [];
+        public bool Ready => ready;
+
+        public Task<ShazamAnswer?> RecognizeAsync(short[] samples, int rate)
+        {
+            Asked.Add(samples.Length);
+            return Task.FromResult(answer(samples));
+        }
+    }
+
+    private static async Task<Identification?> AskUntilDone(SongListener ear, FakeTab tab)
+    {
+        var t = DateTime.UtcNow;
+        var asking = ear.IdentifyAsync(tab, t);
+        for (int i = 0; i < 80 && !asking.IsCompleted; i++)
+        {
+            t = await TickFor(ear, [tab], t, 1);
+            // The question carries on off this thread: let it set up its next clip before the
+            // next tick, or the ticks run past its two minutes before it looks again.
+            await Task.Delay(10);
+        }
+        return await asking;
+    }
+
+    [Fact]
+    public async Task ShazamNamesTheSongFromTenSecondsOfIt()
+    {
+        var library = new SongLibrary(_folder);
+        var shazam = new FakeShazam(_ => new ShazamAnswer("Get Lucky", "Daft Punk"));
+        var tab = new FakeTab("www.example.com", "", Song(3, 60), category: "Entertainment");
+        var ear = new SongListener(() => library, () => true, Inline, service: shazam);
+        var found = await AskUntilDone(ear, tab);
+        Assert.Equal("Get Lucky", found?.Song?.Title);
+        Assert.Equal("Daft Punk", found!.Song!.Artist);
+        Assert.True(found.ByShazam);
+        Assert.Equal([(int)(SongListener.ClipSeconds * AudioFingerprint.SampleRate)], shazam.Asked);
+        Assert.Equal("Get Lucky", SongAnswer.Of(found, true).Headline);
+    }
+
+    [Fact]
+    public async Task AYouTubeSongPageIsListenedToWhileShazamCanBeAskedWithItsOwnNameToFallBackOn()
+    {
+        // The page's title is not trusted over Shazam (the person found such answers wrong).
+        var library = new SongLibrary(_folder);
+        var shazam = new FakeShazam(_ => new ShazamAnswer("Real Song", "Real Band"));
+        var ear = new SongListener(() => library, () => true, Inline, service: shazam);
+        var found = await AskUntilDone(ear, new FakeTab("www.youtube.com", "aaaaaaaaaaa", Song(6, 150)));
+        Assert.True(found!.ByShazam);
+        Assert.Equal("Real Song", found.Song!.Title);
+
+        // Shazam does not know it: the page's own name, said to be that.
+        var never = new FakeShazam(_ => new ShazamAnswer(null, null));
+        var ear2 = new SongListener(() => library, () => true, Inline, service: never);
+        var page = await AskUntilDone(ear2, new FakeTab("www.youtube.com", "bbbbbbbbbbb", Song(7, 150)));
+        Assert.NotEmpty(never.Asked);
+        Assert.True(page!.FromPage);
+        Assert.NotNull(page.Song);
+        Assert.Equal("From the page's title", SongAnswer.Of(page, true).Source);
+
+        // Shazam cannot be asked: the page's name at once, not a library guess.
+        var failing = new FakeShazam(_ => null);
+        var ear3 = new SongListener(() => library, () => true, Inline, service: failing);
+        var fallback = await AskUntilDone(ear3, new FakeTab("www.youtube.com", "ccccccccccc", Song(8, 150)));
+        Assert.Single(failing.Asked);
+        Assert.True(fallback!.FromPage);
+    }
+
+    [Fact]
+    public async Task APlaylistThatMovesOnMidQuestionIsNotNamedFromTheNextSongsPage()
+    {
+        var library = new SongLibrary(_folder);
+        var never = new FakeShazam(_ => new ShazamAnswer(null, null));
+        var ear = new SongListener(() => library, () => true, Inline, service: never);
+        var tab = new FakeTab("www.youtube.com", "ddddddddddd", Song(9, 150));
+        int hears = 0;
+        tab.OnHear = () =>
+        {
+            if (++hears == 6)
+            {
+                tab.Url = "https://www.youtube.com/watch?v=eeeeeeeeeee";
+                tab.VideoId = "eeeeeeeeeee";
+            }
+        };
+        var found = await AskUntilDone(ear, tab);
+        Assert.True(hears >= 6);
+        Assert.False(found?.FromPage ?? false);
+        Assert.Null(found?.Song);
+    }
+
+    [Fact]
+    public void TheSongsNamedAreKeptNewestFirstAcrossARestart()
+    {
+        string path = Path.Combine(_folder, "songs", "heard.json");
+        var at = new DateTime(2026, 11, 15, 12, 0, 0, DateTimeKind.Utc);
+        var history = new SongHistory(path);
+        Assert.Empty(history.Songs);
+        history.Add(new HeardSong("Get Lucky", "Daft Punk", "By Shazam", "youtube.com", at));
+        history.Add(new HeardSong("Despacito", "Luis Fonsi", "By Shazam", "tiktok.com", at.AddMinutes(5)));
+        // The same song again moves to the top, not listed twice (a live cut is the same song).
+        history.Add(new HeardSong("Get Lucky (Live)", "Daft Punk", "By Shazam", "youtube.com", at.AddMinutes(9)));
+        Assert.Equal(["Get Lucky (Live)", "Despacito"], history.Songs.Select(s => s.Title));
+
+        var again = new SongHistory(path);
+        Assert.Equal(["Get Lucky (Live)", "Despacito"], again.Songs.Select(s => s.Title));
+        Assert.Equal("tiktok.com", again.Songs[1].Site);
+
+        for (int i = 0; i < SongHistory.Most + 5; i++)
+            again.Add(new HeardSong("Song " + i, "Band " + i, "By Shazam", "", at.AddMinutes(10 + i)));
+        Assert.Equal(SongHistory.Most, again.Songs.Count);
+        Assert.Equal("Song " + (SongHistory.Most + 4), again.Songs[0].Title);
+
+        again.Clear();
+        Assert.Empty(new SongHistory(path).Songs);
+    }
+
+    [Fact]
+    public void AnUnreadableSongHistoryIsNeverWrittenOver()
+    {
+        string path = Path.Combine(_folder, "songs", "heard.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, "{ not json");
+        var history = new SongHistory(path);
+        history.Add(new HeardSong("A", "B", "By Shazam", "", DateTime.UtcNow));
+        Assert.True(history.Unreadable);
+        Assert.Equal("{ not json", File.ReadAllText(path));
+        // What was added stays for this run, unsaved.
+        Assert.Equal("A", Assert.Single(history.Songs).Title);
+        File.WriteAllText(path, "[null]");
+        Assert.True(new SongHistory(path).Unreadable);
+        File.WriteAllText(path, "[{\"Title\": \"a\"}]");
+        Assert.True(new SongHistory(path).Unreadable);
+        File.WriteAllText(path, "");
+        Assert.False(new SongHistory(path).Unreadable);
+    }
+
+    [Fact]
+    public void ASongWithNoArtistIsKeptWithoutOneAndNotListedUnderItself()
+    {
+        // The answer shows the site where there is no artist; the history keeps the artist, empty.
+        var song = new LearnedSong(0, "x", "Untitled Groove", "", "youtube.com", DateTime.UtcNow, 0);
+        var shown = SongAnswer.Of(new Identification(song, 0, 0, 0) { FromPage = true }, true);
+        Assert.Equal("youtube.com", shown.Detail);
+        Assert.Equal("", shown.Artist);
+        Assert.Equal("Untitled Groove", shown.Query);
+        HeardSong[] history = [new("Untitled Groove", "", "From the page's title", "youtube.com", DateTime.UtcNow), new("Other", "Band", "By Shazam", "", DateTime.UtcNow)];
+        Assert.Equal(["Other"], SongAnswer.RecentRows(history, shown, 5).Select(s => s.Title));
+
+        string root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        string form = File.ReadAllText(Path.Combine(root, "src", "Gergur", "UI", "MainForm.cs"));
+        // A pin only: the song kept is the named one's own artist, and the panel is given the list.
+        Assert.Contains("session.SongHistory.Add(new Music.HeardSong(named.Title, named.Artist, answer.Source, site, DateTime.UtcNow));", form);
+        Assert.Contains("panel.SetHistory(session.SongHistory.Songs);", form);
+        Assert.Contains("s.SongHistory.Clear();", form);
+    }
+
+    [Fact]
+    public void ThePanelListsEarlierSongsButNotTheOneShown()
+    {
+        var at = new DateTime(2026, 11, 15, 12, 0, 0, DateTimeKind.Utc);
+        HeardSong[] history =
+        [
+            new("Get Lucky", "Daft Punk", "By Shazam", "", at),
+            new("Despacito", "Luis Fonsi", "By Shazam", "", at.AddMinutes(-3)),
+            new("One", "U2", "By Shazam", "", at.AddMinutes(-9)),
+        ];
+        var shown = new SongAnswer("Get Lucky", "Daft Punk", false) { Artist = "Daft Punk", Source = "By Shazam", Query = "Get Lucky Daft Punk" };
+        Assert.Equal(["Despacito", "One"], SongAnswer.RecentRows(history, shown, 5).Select(s => s.Title));
+        Assert.Equal(["Get Lucky"], SongAnswer.RecentRows(history, SongAnswer.Listening, 1).Select(s => s.Title));
+
+        Assert.Equal("just now", SongAnswer.Ago(at, at.AddSeconds(20)));
+        Assert.Equal("5 min ago", SongAnswer.Ago(at, at.AddMinutes(5)));
+        Assert.Equal("3 h ago", SongAnswer.Ago(at, at.AddHours(3)));
+        Assert.Equal("yesterday", SongAnswer.Ago(at, at.AddHours(30)));
+        Assert.Equal(at.ToLocalTime().ToString("MMM d", System.Globalization.CultureInfo.InvariantCulture), SongAnswer.Ago(at, at.AddDays(4)));
+
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                string? opened = null;
+                bool cleared = false;
+                using var panel = new SongFlyout(() => { }, q => opened = q, () => cleared = true);
+                panel.CreateControl();
+                _ = panel.Handle;
+                panel.SetHistory(history);
+                panel.SetAnswer(shown, "");
+                panel.Relayout(keepPlace: false);
+                Assert.Equal(["Despacito", "One"], panel.Listed.Select(s => s.Title));
+                panel.Spots.Single(s => s.Spoken == "Despacito by Luis Fonsi").Run!();
+                Assert.Equal("Despacito Luis Fonsi", opened);
+                // Two clicks: the first only asks.
+                panel.Spots.Single(s => s.Spoken == "Clear").Run!();
+                Assert.False(cleared);
+                panel.Spots.Single(s => s.Spoken == "Clear all?").Run!();
+                Assert.True(cleared);
+                panel.SetHistory([]);
+                panel.Relayout(keepPlace: false);
+                Assert.Empty(panel.Listed);
+                Assert.DoesNotContain(panel.Spots, s => s.Spoken == "Clear");
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        Assert.Null(failure);
+    }
+
+    [Fact]
+    public void FindOnYouTubeIsOfferedOnlyForASongNamed()
+    {
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                string? opened = null;
+                using var panel = new SongFlyout(() => { }, q => opened = q);
+                panel.CreateControl();
+                _ = panel.Handle;
+                panel.SetAnswer(new SongAnswer("Get Lucky", "Daft Punk", false) { Source = "By Shazam", Query = "Get Lucky Daft Punk" }, "");
+                panel.Relayout(keepPlace: false);
+                var spot = Assert.Single(panel.Spots, s => s.Spoken == "Find on YouTube");
+                spot.Run!();
+                Assert.Equal("Get Lucky Daft Punk", opened);
+                Assert.Contains(panel.Spots, s => s.Spoken == "Listen again");
+
+                panel.SetAnswer(SongAnswer.Listening, "");
+                panel.Relayout(keepPlace: false);
+                Assert.DoesNotContain(panel.Spots, s => s.Spoken == "Find on YouTube");
+                panel.SetAnswer(new SongAnswer("Could not find this song", "Shazam did not know it.", false), "");
+                panel.Relayout(keepPlace: false);
+                Assert.DoesNotContain(panel.Spots, s => s.Spoken == "Find on YouTube");
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        Assert.Null(failure);
+        // A cut never leaves half a character.
+        string emoji = new string('a', 199) + "🎵";
+        Assert.DoesNotContain("%EF%BF%BD", SongAnswer.YouTubeSearch(emoji));
+    }
+
+    [Fact]
+    public async Task NotKnownToShazamItListensOnThenSaysSo()
+    {
+        var library = new SongLibrary(_folder);
+        int asked = 0;
+        var shazam = new FakeShazam(_ => ++asked < 3 ? new ShazamAnswer(null, null) : new ShazamAnswer("Later Part", "Band"));
+        var tab = new FakeTab("www.example.com", "", Song(3, 90), category: "Entertainment");
+        var ear = new SongListener(() => library, () => true, Inline, service: shazam);
+        // Not known on the first clips, known on a later one: it kept listening.
+        var later = await AskUntilDone(ear, tab);
+        Assert.True(later?.Song?.Title == "Later Part", $"asked {asked}, answer {later?.Song?.Title ?? "none"}, null answer {later is null}");
+        Assert.Equal(3, asked);
+
+        var never = new FakeShazam(_ => new ShazamAnswer(null, null));
+        var once = new SongListener(() => library, () => true, Inline, keepListening: TimeSpan.Zero, service: never);
+        var none = await AskUntilDone(once, new FakeTab("www.example.com", "", Song(4, 60), category: "Entertainment"));
+        Assert.NotNull(none);
+        Assert.Null(none.Song);
+        Assert.True(none.ByShazam);
+        Assert.Equal("Shazam did not know it.", SongAnswer.Of(none, true).Detail);
+    }
+
+    [Fact]
+    public async Task WhenShazamCannotBeAskedTheLibraryAnswers()
+    {
+        var library = new SongLibrary(_folder);
+        var song = Song(1, 90);
+        library.Put(Info("aaaaaaaaaaa", "A"), 90, AudioFingerprint.Landmarks(song), DateTime.UtcNow);
+        var tab = new FakeTab("www.example.com", "", song.AsSpan(20 * Rate, 40 * Rate).ToArray(), category: "Entertainment");
+
+        // Installed and on, but failing (null): the library names it.
+        var failing = new FakeShazam(_ => null);
+        var found = await AskUntilDone(new SongListener(() => library, () => true, Inline, keepListening: TimeSpan.Zero, service: failing), tab);
+        Assert.Equal("A", found?.Song?.Title);
+        Assert.False(found!.ByShazam);
+        Assert.NotEmpty(failing.Asked);
+
+        // Not ready (off, or SongRec not installed): never asked.
+        var off = new FakeShazam(_ => new ShazamAnswer("Wrong", "Wrong"), ready: false);
+        var tab2 = new FakeTab("www.example.com", "", song.AsSpan(20 * Rate, 40 * Rate).ToArray(), category: "Entertainment");
+        found = await AskUntilDone(new SongListener(() => library, () => true, Inline, keepListening: TimeSpan.Zero, service: off), tab2);
+        Assert.Equal("A", found?.Song?.Title);
+        Assert.Empty(off.Asked);
+    }
+
+    [Fact]
+    public void SongRecsAnswerIsRead()
+    {
+        // Shapes SongRec 0.8.1 printed here on 2026-11-15: a song, and a tone Shazam did not know.
+        var song = Shazam.Parse("""
+            {"matches": [{"id": "1", "offset": 73.4}], "tagid": "x",
+             "track": {"title": "Get Lucky", "subtitle": "Daft Punk, Pharrell Williams & Nile Rodgers", "key": "1"}}
+            """);
+        Assert.Equal(new ShazamAnswer("Get Lucky", "Daft Punk, Pharrell Williams & Nile Rodgers"), song);
+        Assert.Equal(new ShazamAnswer(null, null), Shazam.Parse("""{"location": {}, "matches": [], "tagid": "y"}"""));
+        // Anything printed around the JSON is ignored; anything else is no answer.
+        Assert.Equal("Get Lucky", Shazam.Parse("note: x\n" + """{"track": {"title": "Get Lucky"}}""" + "\n")!.Title);
+        Assert.Null(Shazam.Parse(""));
+        Assert.Null(Shazam.Parse("error: no network"));
+        Assert.Null(Shazam.Parse("{not json}"));
+        Assert.Null(Shazam.Parse("""{"track": {"title": ""}}"""));
+        // One printable line each.
+        Assert.Equal("Title Two", Shazam.Parse("{\"track\": {\"title\": \"Title\\u0007\\nTwo\"}}")!.Title);
+    }
+
+    [Fact]
+    public void TheClipIsWrittenAsAWav()
+    {
+        byte[] wav = Shazam.Wav([1, -1, 300], 11025);
+        Assert.Equal(44 + 6, wav.Length);
+        Assert.Equal("RIFF", System.Text.Encoding.ASCII.GetString(wav, 0, 4));
+        Assert.Equal(36 + 6, BitConverter.ToInt32(wav, 4));
+        Assert.Equal("WAVEfmt ", System.Text.Encoding.ASCII.GetString(wav, 8, 8));
+        Assert.Equal(1, BitConverter.ToInt16(wav, 20));      // PCM
+        Assert.Equal(1, BitConverter.ToInt16(wav, 22));      // mono
+        Assert.Equal(11025, BitConverter.ToInt32(wav, 24));
+        Assert.Equal(16, BitConverter.ToInt16(wav, 34));
+        Assert.Equal("data", System.Text.Encoding.ASCII.GetString(wav, 36, 4));
+        Assert.Equal(300, BitConverter.ToInt16(wav, 48));
+    }
+
+    [Fact]
+    public async Task WithoutSongRecShazamIsNotReadyAndNothingRuns()
+    {
+        var missing = new Shazam(() => true, Path.Combine(_folder, "nowhere", "songrec.exe"));
+        Assert.False(missing.Ready);
+        Assert.Null(await missing.RecognizeAsync(new short[11025 * 10], 11025));
+        Directory.CreateDirectory(_folder);
+        string exe = Path.Combine(_folder, "songrec.exe");
+        File.WriteAllText(exe, "");
+        Assert.False(new Shazam(() => false, exe).Ready);
+        Assert.True(new Shazam(() => true, exe).Ready);
+        // Too short to ask about.
+        Assert.Null(await new Shazam(() => true, exe).RecognizeAsync(new short[11025], 11025));
+    }
+
+    [Fact]
+    public void ShazamIsTheSettingsPagesAndPausesTheCatalog()
+    {
+        Assert.Contains(nameof(Gergur.App.Settings.ShazamSongs), Gergur.App.SettingsPatch.DialogOnly);
+        Assert.True(new Gergur.App.Settings().ShazamSongs);
+        string session = File.ReadAllText(Path.Combine(RepoRoot(), "src", "Gergur", "App", "AppSession.cs"));
+        Assert.Contains("new Music.SongCatalog(_songLibrary.Value, () => FillingSongLibrary,", session);
+        Assert.Contains("Settings.BuildSongLibrary && !SongService.Ready", session);
+    }
+
+    // The real process handling, with batch files standing in for SongRec.
+
+    private string Clips => Path.Combine(_folder, "clips");
+
+    private Shazam StandIn(string body, double limitSeconds = 15)
+    {
+        Directory.CreateDirectory(_folder);
+        string bat = Path.Combine(_folder, "songrec-" + Guid.NewGuid().ToString("N")[..8] + ".bat");
+        File.WriteAllText(bat, "@echo off\r\n" + body.Replace("\n", "\r\n") + "\r\n");
+        return new Shazam(() => true, bat, TimeSpan.FromSeconds(limitSeconds), Clips);
+    }
+
+    private static short[] TenSeconds => new short[AudioFingerprint.SampleRate * 10];
+
+    private int ClipsLeft => Directory.Exists(Clips) ? Directory.GetFiles(Clips, "*.wav").Length : 0;
+
+    [Fact]
+    public async Task AStandInSongRecIsAskedAsSongRecIsAndItsClipIsGone()
+    {
+        // Asked with the command and a clip that exists while it runs.
+        var shazam = StandIn("""
+            if not "%~1"=="audio-file-to-recognized-song" exit /b 4
+            if not exist "%~2" exit /b 3
+            echo {"matches": [], "track": {"title": "Stub Song", "subtitle": "Stub Band"}}
+            """);
+        Assert.Equal(new ShazamAnswer("Stub Song", "Stub Band"), await shazam.RecognizeAsync(TenSeconds, AudioFingerprint.SampleRate));
+        Assert.Equal(0, ClipsLeft);
+    }
+
+    [Fact]
+    public async Task AFailingSongRecIsNoAnswer()
+    {
+        Assert.Null(await StandIn("echo boom\nexit /b 1").RecognizeAsync(TenSeconds, AudioFingerprint.SampleRate));
+        // A file that is no program at all.
+        Directory.CreateDirectory(_folder);
+        string junk = Path.Combine(_folder, "songrec.exe");
+        File.WriteAllText(junk, "not a program");
+        Assert.Null(await new Shazam(() => true, junk, null, Clips).RecognizeAsync(TenSeconds, AudioFingerprint.SampleRate));
+        Assert.Equal(0, ClipsLeft);
+    }
+
+    [Fact]
+    public async Task ASlowSongRecIsEndedAtTheLimit()
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Assert.Null(await StandIn("ping -n 30 127.0.0.1 >nul", limitSeconds: 1).RecognizeAsync(TenSeconds, AudioFingerprint.SampleRate));
+        Assert.InRange(watch.Elapsed.TotalSeconds, 0.5, 10);
+        Assert.Equal(0, ClipsLeft);
+    }
+
+    [Fact]
+    public async Task OutputHeldOpenAfterSongRecHasGoneDoesNotHang()
+    {
+        // A program it started keeps its output open after it exits.
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Assert.Null(await StandIn("start \"\" /b ping -n 8 127.0.0.1", limitSeconds: 1).RecognizeAsync(TenSeconds, AudioFingerprint.SampleRate));
+        Assert.InRange(watch.Elapsed.TotalSeconds, 0.5, 7);
+    }
+
+    [Fact]
+    public async Task AFloodOfOutputIsCutAndRead()
+    {
+        // About 1.2 MB, over the 1 MB read: cut, not held whole, and no answer.
+        var shazam = StandIn("for /L %%i in (1,1,15000) do @echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+        Assert.Null(await shazam.RecognizeAsync(TenSeconds, AudioFingerprint.SampleRate));
+    }
+
+    [Fact]
+    public async Task OldClipsLeftBehindAreSweptAtTheFirstQuestion()
+    {
+        Directory.CreateDirectory(Clips);
+        string old = Path.Combine(Clips, "old.wav"), fresh = Path.Combine(Clips, "fresh.wav");
+        File.WriteAllText(old, "x");
+        File.WriteAllText(fresh, "x");
+        File.SetLastWriteTimeUtc(old, DateTime.UtcNow - TimeSpan.FromHours(2));
+        await StandIn("""echo {"matches": []}""").RecognizeAsync(TenSeconds, AudioFingerprint.SampleRate);
+        Assert.False(File.Exists(old));
+        Assert.True(File.Exists(fresh));
+    }
+
+    [Fact]
+    public async Task AQuestionAsksShazamAtMostEightTimesAndStopsOnceItFails()
+    {
+        var library = new SongLibrary(_folder);
+        var never = new FakeShazam(_ => new ShazamAnswer(null, null));
+        var ear = new SongListener(() => library, () => true, Inline, service: never);
+        var none = await AskUntilDone(ear, new FakeTab("www.example.com", "", Song(4, 150), category: "Entertainment"));
+        Assert.Equal(SongListener.MaxShazamAsks, never.Asked.Count);
+        Assert.True(none!.ByShazam);
+
+        var failing = new FakeShazam(_ => null);
+        var ear2 = new SongListener(() => library, () => true, Inline, service: failing);
+        await AskUntilDone(ear2, new FakeTab("www.example.com", "", Song(5, 150), category: "Entertainment"));
+        Assert.Single(failing.Asked);
     }
 }

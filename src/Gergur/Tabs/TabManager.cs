@@ -51,9 +51,10 @@ public sealed class TabManager
         Blocker = blocker;
     }
 
-    public async Task<Tab> CreateTabAsync(string? url, bool activate = true)
+    /// <param name="profile">The browser profile it is in, the empty string for the default one.</param>
+    public async Task<Tab> CreateTabAsync(string? url, bool activate = true, string profile = "")
     {
-        var tab = new Tab(this);
+        var tab = new Tab(this, profile);
         RegisterTab(tab);
         string urlAtStart = tab.Url;
         if (activate)
@@ -79,19 +80,29 @@ public sealed class TabManager
     internal static bool ShouldOpenInitialUrl(string urlAtStart, string urlNow, string? pendingNavigation)
         => pendingNavigation is null && urlNow == urlAtStart;
 
+    /// <summary>
+    /// The profile a tab coming back is put in (<see cref="Data.ProfileStore.Resolve"/>): one
+    /// deleted since goes to the default profile. Set by the window.
+    /// </summary>
+    public Func<string, string> ResolveProfile { get; set; } = profile => profile;
+
     /// <summary>Restored session tab: stays a Discarded snapshot (zero processes) until clicked.</summary>
     public Tab AddSnapshotTab(TabSnapshot snapshot)
     {
-        var tab = new Tab(this, snapshot);
+        var tab = new Tab(this, snapshot with { Profile = ResolveProfile(snapshot.Profile) });
         RegisterTab(tab);
         RaiseChanged();
         return tab;
     }
 
-    /// <summary>window.open target: an activated tab whose navigation the opener drives.</summary>
+    /// <summary>
+    /// window.open target: an activated tab whose navigation the opener drives. In the
+    /// opener's profile, so a sign-in popup signs in to the account the page is in, and
+    /// because the engine hands the popup the opener's session.
+    /// </summary>
     internal async Task<Tab> CreatePopupTabAsync(Tab? opener = null)
     {
-        var tab = await CreateTabAsync(url: null, activate: true);
+        var tab = await CreateTabAsync(url: null, activate: true, profile: opener?.Profile ?? "");
         tab.Opener = opener;
         return tab;
     }
@@ -307,10 +318,10 @@ public sealed class TabManager
     /// recorded a url and about:blank is not remembered, but that is a side effect of
     /// NavigateAsync rather than a decision, and this should not depend on it.
     /// </summary>
-    internal async Task<Tab?> OpenOrDiscardAsync(string url, bool activate, bool muted = false)
+    internal async Task<Tab?> OpenOrDiscardAsync(string url, bool activate, bool muted = false, string profile = "")
     {
         var previous = ActiveTab;
-        var tab = new Tab(this) { ReportsBuildFailure = false };
+        var tab = new Tab(this, profile) { ReportsBuildFailure = false };
         // Before the view exists, which is the only point early enough for a page that plays
         // the moment it loads.
         if (muted)
@@ -346,7 +357,7 @@ public sealed class TabManager
         if (_tuckedAway.Remove(tab))
         {
             if (remember && !HomePage.IsHome(tab.Url))
-                _recentlyClosed.Push(new TabSnapshot(tab.Url, tab.Title));
+                _recentlyClosed.Push(new TabSnapshot(tab.Url, tab.Title, tab.Profile));
             tab.Dispose();
             ForgetOpener(tab);
             RaiseChanged();
@@ -357,7 +368,7 @@ public sealed class TabManager
             return;
         _tabs.RemoveAt(index);
         if (remember && !HomePage.IsHome(tab.Url))
-            _recentlyClosed.Push(new TabSnapshot(tab.Url, tab.Title));
+            _recentlyClosed.Push(new TabSnapshot(tab.Url, tab.Title, tab.Profile));
         bool wasActive = ActiveTab == tab;
         if (wasActive)
             ActiveTab = null;

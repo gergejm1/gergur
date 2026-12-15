@@ -392,6 +392,12 @@
                 { site: "shop.example.org", email: "person.b@example.com", namedBy: "Claude Code" },
             ],
             googleAccountsUnreadable: false,
+            profiles: [
+                { id: "p-0000000a", name: "Work", color: "#1A73E8", tabs: 2 },
+            ],
+            profilesUnreadable: false,
+            profileColors: ["#E8710A", "#1A73E8", "#188038", "#D93025", "#9334E6", "#F9AB00", "#007B83", "#C5221F"],
+            profileNameMax: 30,
         };
         var settingsAtStart = copy(settings);
 
@@ -635,6 +641,24 @@
                 case "settings.forgetGoogleAccounts":
                     settings.googleAccounts = [];
                     return {};
+                case "settings.addProfile": {
+                    var newName = text(args, "name").trim();
+                    if (!newName) throw refusal("A profile needs a name.");
+                    if (settings.profiles.some(function (p) { return p.name.toLowerCase() === newName.toLowerCase(); })) throw refusal("There is already a profile called " + newName + ".");
+                    settings.profiles.push({ id: "p-" + ("0000000" + (settings.profiles.length + 11).toString(16)).slice(-8), name: newName, color: settings.profileColors[settings.profiles.length % 8], tabs: 0 });
+                    return {};
+                }
+                case "settings.renameProfile":
+                case "settings.recolorProfile":
+                case "settings.deleteProfile": {
+                    var pid = text(args, "id");
+                    var at = settings.profiles.findIndex(function (p) { return p.id === pid; });
+                    if (at < 0) throw refusal("There is no such profile.");
+                    if (op === "settings.deleteProfile") settings.profiles.splice(at, 1);
+                    else if (op === "settings.renameProfile") settings.profiles[at].name = text(args, "name").trim();
+                    else settings.profiles[at].color = text(args, "color");
+                    return {};
+                }
                 case "agents.list":
                     return { apiLine: "Agent API on 127.0.0.1:24002 \u00b7 token protected", nowUtc: iso(options.now ? options.now() : Date.now()), agents: agents };
                 case "agents.show": {

@@ -29,9 +29,12 @@ public sealed class BrowserEnvironment
         ProxyInForce = proxyInForce;
     }
 
+    /// <summary>The engine's data folder. Each browser profile is a folder in its EBWebView folder: the default one "Default", another WV2Profile_ and its name.</summary>
+    public static string UserDataFolder => Path.Combine(Settings.DataDir, "Profile");
+
     public static async Task<BrowserEnvironment> CreateAsync(Settings settings)
     {
-        string userDataFolder = Path.Combine(Settings.DataDir, "Profile");
+        string userDataFolder = UserDataFolder;
         Directory.CreateDirectory(userDataFolder);
 
         // Read beside the arguments, which read the same property, so what is recorded is
@@ -124,9 +127,13 @@ public sealed class BrowserEnvironment
     /// Creates a WebView2 control parented into <paramref name="host"/> and initialized
     /// on the shared environment. WebView2.Source must never be assigned before this
     /// completes - that triggers implicit init against a default, non-shared environment.
+    /// <paramref name="profile"/> is the browser profile (<see cref="Data.ProfileStore"/>), the
+    /// empty string for the default one, which is built exactly as before profiles existed.
     /// </summary>
-    public async Task<WebView2> CreateWebViewAsync(Control host, bool visible, bool agentWindow)
+    public async Task<WebView2> CreateWebViewAsync(Control host, bool visible, bool agentWindow, string profile = "")
     {
+        if (profile.Length > 0 && !Data.ProfileStore.IsId(profile))
+            throw new ArgumentException("not a profile id", nameof(profile));
         var webView = new WebView2
         {
             Dock = DockStyle.Fill,
@@ -139,7 +146,16 @@ public sealed class BrowserEnvironment
         try
         {
             _ = webView.Handle; // force HWND creation; init needs it even while the control is hidden
-            await webView.EnsureCoreWebView2Async(Core);
+            if (profile.Length == 0)
+            {
+                await webView.EnsureCoreWebView2Async(Core);
+            }
+            else
+            {
+                var options = Core.CreateCoreWebView2ControllerOptions();
+                options.ProfileName = profile;
+                await webView.EnsureCoreWebView2Async(Core, options);
+            }
             ApplyViewSettings(webView.CoreWebView2, Settings, agentWindow);
             // Before the first page is asked for, once per run, and bounded: see SiteWorkarounds.
             await SiteWorkarounds.ResetServiceWorkersOnceAsync(webView.CoreWebView2);

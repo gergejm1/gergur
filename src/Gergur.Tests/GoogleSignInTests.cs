@@ -307,7 +307,7 @@ public sealed class GoogleSignInTests : IDisposable
         // Taken as the agent's action before anything, so its own click is never remembered as the person's.
         Assert.Matches(@"Acting\(tab\);\s*if \(tab\.FedCm is \{ \} fedCm && fedCm\.Current is \{ \} shown\s*&& FedCmWatch\.Applies\([^;]*\)\)\s*return await FedCmLoginAsync\(tab, fedCm, shown, asked\);\s*if \(GoogleSignIn\.IsGooglePage\(tab\.CommittedSourceForOtherThreads\)\)\s*return await GoogleLoginAsync\(tab, asked\);", server);
         // The account named, else the person's for that site, else nothing is clicked.
-        Assert.Contains("_session.GoogleAccounts.For(site) is { } kept", google);
+        Assert.Contains("RememberedGoogleAccount(tab, site) is { } kept", google);
         Assert.Matches(@"if \(email is null\)\s*return \(200[^;]*NoGoogleAccountRemembered", google);
         Assert.Matches(@"if \(BoolFrom\(""submit""\) == false\)\s*return", google);
         // Nothing at all is clicked on Google's consent screen, before anything is marked.
@@ -374,7 +374,7 @@ public sealed class GoogleSignInTests : IDisposable
         string server = Code("App/AgentServer.cs");
         // Only an account the agent named, only with the site known, only once Google has
         // stopped asking: in both ways of signing in with Google.
-        Assert.Equal(2, Regex.Matches(server, @"bool learned = asked is not null && !still && siteOut is not null && await RememberNamedAsync\(siteOut, email\);").Count);
+        Assert.Equal(2, Regex.Matches(server, @"bool learned = asked is not null && !still && siteOut is not null && tab\.Profile\.Length == 0 && await RememberNamedAsync\(siteOut, email\);").Count);
         var keep = Regex.Match(server, @"async Task<bool> RememberNamedAsync\(string site, string email\)[\s\S]*?\r?\n        \}\r?\n").Value;
         Assert.Contains("_session.GoogleAccounts.For(site) == email", keep);
         Assert.Contains("_session.GoogleAccounts.Remember(site, email, DateTime.UtcNow, caller.Name)", keep);

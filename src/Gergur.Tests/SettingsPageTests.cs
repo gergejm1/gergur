@@ -45,6 +45,9 @@ public sealed class SettingsPageTests : IDisposable
         public void ShowPairing() => Did.Add("pairing");
         public void Restart() => Did.Add("restart");
         public GoogleAccountStore GoogleAccounts { get; set; } = new(Path.Combine(Path.GetTempPath(), "gergur-tests", "google-accounts-" + Guid.NewGuid().ToString("N") + ".json"));
+        public ProfileStore Profiles { get; set; } = new(Path.Combine(Path.GetTempPath(), "gergur-tests", "profiles-" + Guid.NewGuid().ToString("N") + ".json"));
+        public int TabsIn(string profileId) => profileId.Length;
+        public void CloseTabsIn(string profileId) => Did.Add("close " + profileId);
         public void Refresh() => Did.Add("refresh");
     }
 
@@ -87,6 +90,37 @@ public sealed class SettingsPageTests : IDisposable
 
         Assert.True(Ask(host, "settings.forgetGoogleAccounts").GetProperty("ok").GetBoolean());
         Assert.Empty(new GoogleAccountStore(Path.Combine(_dir, "google-accounts.json")).Items);
+    }
+
+    [Fact]
+    public void ProfilesAreListedMadeChangedAndDeletedFromThePage()
+    {
+        var host = new FakeHost { Profiles = new ProfileStore(Path.Combine(_dir, "profiles.json")) };
+        Assert.True(Ask(host, "settings.addProfile", new { name = "Work" }).GetProperty("ok").GetBoolean());
+        var listed = Ask(host, "settings.list").GetProperty("result");
+        var work = Assert.Single(listed.GetProperty("profiles").EnumerateArray());
+        string id = work.GetProperty("id").GetString()!;
+        Assert.Equal("Work", work.GetProperty("name").GetString());
+        Assert.Equal(id.Length, work.GetProperty("tabs").GetInt32());   // the fake host's count
+        Assert.Equal(ProfileStore.Palette, listed.GetProperty("profileColors").EnumerateArray().Select(c => c.GetString()));
+        Assert.False(listed.GetProperty("profilesUnreadable").GetBoolean());
+
+        var taken = Ask(host, "settings.addProfile", new { name = "work" });
+        Assert.False(taken.GetProperty("ok").GetBoolean());
+        Assert.Contains("already a profile called work", taken.GetProperty("error").GetString());
+
+        Assert.True(Ask(host, "settings.renameProfile", new { id, name = "Office" }).GetProperty("ok").GetBoolean());
+        Assert.True(Ask(host, "settings.recolorProfile", new { id, color = "#188038" }).GetProperty("ok").GetBoolean());
+        Assert.False(Ask(host, "settings.recolorProfile", new { id, color = "url(x)" }).GetProperty("ok").GetBoolean());
+        var changed = new ProfileStore(Path.Combine(_dir, "profiles.json")).Find(id)!;
+        Assert.Equal(("Office", "#188038"), (changed.Name, changed.Color));
+
+        // Deleting closes its tabs too, and only then is it gone.
+        Assert.True(Ask(host, "settings.deleteProfile", new { id }).GetProperty("ok").GetBoolean());
+        Assert.Contains("close " + id, host.Did);
+        Assert.Empty(new ProfileStore(Path.Combine(_dir, "profiles.json")).Items);
+        Assert.False(Ask(host, "settings.deleteProfile", new { id }).GetProperty("ok").GetBoolean());
+        Assert.Contains("refresh", host.Did);
     }
 
     [Fact]

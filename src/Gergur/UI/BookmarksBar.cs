@@ -106,12 +106,17 @@ public sealed class BookmarksBar : Control
         return palette[hash % (uint)palette.Length];
     }
 
+    /// <summary>The hairline under the bar: the strip's colour, tinted with it for a browser profile.</summary>
+    [System.ComponentModel.Browsable(false)]
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public Color EdgeColor { get; set; } = Theme.TabStripBg;
+
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
         g.Clear(BackColor);
         // A hairline between the chrome and the page.
-        using (var edge = new Pen(Theme.TabStripBg))
+        using (var edge = new Pen(EdgeColor))
             g.DrawLine(edge, 0, Height - 1, Width, Height - 1);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         _placed.Clear();

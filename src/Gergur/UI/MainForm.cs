@@ -9,7 +9,7 @@ using System.Text.Json;
 
 namespace Gergur.UI;
 
-public sealed class MainForm : Form
+public sealed partial class MainForm : Form
 {
     /// <summary>Raised once the last window has closed; Program ends the message loop on it.</summary>
     public static event EventHandler? LastWindowClosed;
@@ -65,6 +65,7 @@ public sealed class MainForm : Form
                 foreach (var tab in Tabs.AllTabs)
                     tab.RefreshDialogMode();
             UpdateAgentBanner();
+            SyncPriceButton();
             LayoutToolbar();
         }
     }
@@ -336,6 +337,9 @@ public sealed class MainForm : Form
         _tabStrip.TabClicked += async (_, tab) => { await ActivateTabAsync(tab); };   // looking, not claiming: see ClaimForPerson
         _tabStrip.TabCloseClicked += async (_, tab) => { await CloseTabAsync(tab); };
         _tabStrip.NewTabClicked += (_, _) => { ClaimForPerson(); _ = NewTabAsync(); };
+        _tabStrip.NewTabMenuRequested += (_, screen) => ShowNewTabMenu(screen);
+        _tabStrip.TabMenuRequested += (_, at) => ShowTabMenu(at.Tab, at.ScreenLocation);
+        _tabStrip.ProfileColor = ProfileColorOf;
         _tabStrip.TabReordered += (_, move) => Tabs?.MoveTab(move.From, move.To);
         _tabStrip.TabTornOff += (_, drop) => _ = DropTabAsync(drop.Tab, drop.ScreenLocation);
         _tabStrip.TabDragMoved += (_, screen) => UpdateDropIndicators(screen);
@@ -382,6 +386,12 @@ public sealed class MainForm : Form
                 taken.AgentName = null;   // the person went somewhere in it: theirs now
                 _tabStrip.Invalidate();
             }
+            // A bare name typed ("mixamo.com"): if it does not exist, www. of it is tried. The
+            // bar's text is still what was typed here: it raises this from its Enter key, before
+            // anything sets its text again.
+            string typed = _addressBar.Text.Trim();
+            if (url == "https://" + typed || url == "http://" + typed)
+                Tabs?.ActiveTab?.ArmWwwRetry(url);
             await NavigateActiveAsync(url);
         };
         _addressBar.Escaped += (_, _) =>
@@ -399,6 +409,8 @@ public sealed class MainForm : Form
         _mediaButton.Click += (_, _) => ToggleMediaPanel();
         _bookmarkButton = MakeToolButton(Glyphs.StarOutline, 0);
         _menuButton = MakeToolButton(Glyphs.Menu, 0);
+        _profileButton = MakeProfileButton();
+        _priceButton = MakePriceButton();
         // Beside the menu: who is driving the browser, there whenever agents may be.
         _agentsButton = MakeToolButton(AgentGlyphs.Robot, 0);
         _agentsButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
@@ -449,7 +461,7 @@ public sealed class MainForm : Form
 
         _toolbar.Controls.AddRange(
             [_backButton, _forwardButton, _reloadButton, _addressPill,
-             _hideButton, _mediaButton, _downloadsButton, _bookmarkButton, _songButton, _phoneButton, _agentsButton, _menuButton]);
+             _hideButton, _mediaButton, _downloadsButton, _bookmarkButton, _priceButton, _songButton, _phoneButton, _agentsButton, _profileButton, _menuButton]);
         _toolbar.Resize += (_, _) => LayoutToolbar();
         // The hairline between the chrome and the page, drawn here when the bookmarks bar is
         // hidden, since then the toolbar is the chrome's bottom edge.
@@ -457,7 +469,7 @@ public sealed class MainForm : Form
         {
             if (_bookmarksBar is { Visible: true })
                 return;
-            using var edge = new Pen(Theme.TabStripBg);
+            using var edge = new Pen(_tabStrip.Tint?.Strip ?? Theme.TabStripBg);
             e.Graphics.DrawLine(edge, 0, _toolbar.Height - 1, _toolbar.Width, _toolbar.Height - 1);
         };
 
@@ -465,7 +477,8 @@ public sealed class MainForm : Form
         _bookmarksBar.OpenRequested += (_, open) => _ = OpenBookmarkAsync(open.Url, open.NewTab);
         _bookmarksBar.RemoveRequested += (_, url) =>
         {
-            try { _session?.Bookmarks.Remove(url); }
+            // The bar shows the bookmarks of the profile it was last filled from.
+            try { _session?.Bookmarks.For(_barProfile).Remove(url); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 // A menu click has nothing above it to catch this.
@@ -552,8 +565,7 @@ public sealed class MainForm : Form
             return;
         }
         UpdateChrome();   // the star
-        if (_session is not null)
-            _bookmarksBar.SetBookmarks(_session.Bookmarks.Items);
+        SyncBookmarksBar(force: true);
         _bookmarksPushPending = true;
         _pagePushTimer.Start();
     }
@@ -629,11 +641,13 @@ public sealed class MainForm : Form
             return null;
         return new InternalPages.Services(
             _session.History,
-            _session.Bookmarks,
+            // The bookmarks of the profile the page's tab is in, and a tab opened from it in
+            // that profile too: a profile's bookmarks are its own.
+            _session.Bookmarks.For(tab.Profile),
             _session.Downloads,
             // A plain click replaces the page in its own tab; Ctrl or middle click opens a
             // tab behind it, as a link does anywhere else.
-            (url, newTab) => _ = newTab ? (Task)manager.CreateTabAsync(url, activate: false) : tab.NavigateAsync(url),
+            (url, newTab) => _ = newTab ? (Task)manager.CreateTabAsync(url, activate: false, profile: tab.Profile) : tab.NavigateAsync(url),
             new SettingsHost(this, _session),
             new AgentsHost(this, _session, tab));
     }
@@ -774,6 +788,12 @@ public sealed class MainForm : Form
         public void Restart() => Later(window.RestartForNewEngineFlags);
 
         public GoogleAccountStore GoogleAccounts => session.GoogleAccounts;
+
+        public ProfileStore Profiles => session.Profiles;
+
+        public int TabsIn(string profileId) => TabsInProfile(session, profileId);
+
+        public void CloseTabsIn(string profileId) => Later(() => _ = CloseTabsInProfileAsync(session, profileId));
 
         public void Refresh() => window.PushSettingsChanged();
 
@@ -992,9 +1012,11 @@ public sealed class MainForm : Form
     {
         get
         {
+            // The price check's tag only while it is on, in the person's windows.
+            GlyphButton[] price = PriceButtonShown(_settings.PriceCheck, _openedByAgent) ? [_priceButton] : [];
             GlyphButton[] always = _settings.AgentServerEnabled
-                ? [_menuButton, _agentsButton, _phoneButton, _songButton, _bookmarkButton, _downloadsButton]
-                : [_menuButton, _phoneButton, _songButton, _bookmarkButton, _downloadsButton];
+                ? [_menuButton, _profileButton, _agentsButton, _phoneButton, _songButton, .. price, _bookmarkButton, _downloadsButton]
+                : [_menuButton, _profileButton, _phoneButton, _songButton, .. price, _bookmarkButton, _downloadsButton];
             // The now-playing note while something plays, then nearest the address bar the
             // hide button, in an agent's window only (which never shows the note).
             GlyphButton[] shown = _mediaShown ? [.. always, _mediaButton] : always;
@@ -1048,6 +1070,7 @@ public sealed class MainForm : Form
         _agentsPanel?.Dismiss();
         _phonePanel?.Dismiss();
         _songPanel?.Dismiss();
+        _pricePanel?.Dismiss();
         // One of theirs comes forward. A minimised one only when every one of theirs is
         // minimised, and then restored: a hidden window left as the active one would take
         // their typing where nobody can see it, which is worse than a window coming back.
@@ -1197,6 +1220,7 @@ public sealed class MainForm : Form
         _agentsPanel?.Dismiss();
         _phonePanel?.Dismiss();
         _songPanel?.Dismiss();
+        _pricePanel?.Dismiss();
         _mediaPanel ??= new NowPlayingFlyout(action => _ = RunMediaAsync(action), () => _ = GoToMediaTabAsync(), () => _ = HideMediaTabAsync(), () => _ = CloseMediaTabAsync(),
             level => _ = SetMediaVolumeAsync(level), ToggleMediaMute);
         if (_mediaPanel.Visible)
@@ -1349,13 +1373,28 @@ public sealed class MainForm : Form
 
     /// <summary>
     /// Opens the song panel from its button, which starts listening to whatever plays in
-    /// Gergur, or closes it.
+    /// Gergur, or closes it. Closing it, or a click anywhere else taking it down, does not stop
+    /// a listen: it goes on, the microphone on the toolbar pulsing, and opening the panel again
+    /// shows it still listening rather than starting over. One that finishes with the panel
+    /// down leaves a dot on the microphone, and the next open shows that answer instead of
+    /// listening again; Listen again is below it.
     /// </summary>
     private void ToggleSongPanel()
     {
         if (_session is null)
             return;
-        _songPanel ??= new SongFlyout(() => _ = ListenForSongAsync());
+        _songPanel ??= new SongFlyout(() => _ = ListenForSongAsync(), query =>
+        {
+            if (Tabs is { } tabs)
+                _ = tabs.CreateTabAsync(SongAnswer.YouTubeSearch(query), profile: tabs.ActiveTab?.Profile ?? "");
+        }, () =>
+        {
+            if (_session is not { } s)
+                return;
+            s.SongHistory.Clear();
+            _songPanel?.SetHistory(s.SongHistory.Songs);
+        });
+        _songPanel.SetHistory(_session.SongHistory.Songs);
         if (_songPanel.Visible)
         {
             _songPanel.Dismiss();
@@ -1369,10 +1408,53 @@ public sealed class MainForm : Form
         _mediaPanel?.Dismiss();
         _agentsPanel?.Dismiss();
         _phonePanel?.Dismiss();
-        if (!_identifying)
+        bool answerWaiting = SongAnswerWaiting;
+        SongAnswerWaiting = false;
+        if (!_identifying && !answerWaiting)
             _songPanel.SetAnswer(SongAnswer.Listening, "");
         _songPanel.ShowFromButton(this, _songButton);
-        _ = ListenForSongAsync();
+        if (!answerWaiting)
+            _ = ListenForSongAsync();
+    }
+
+    /// <summary>A listen finished while its panel was down: the dot on the microphone, until the panel is opened.</summary>
+    private bool SongAnswerWaiting
+    {
+        get => _songButton.Dot is not null;
+        set
+        {
+            _songButton.Dot = value ? Theme.Accent : null;
+            _songTip.SetToolTip(_songButton, value
+                ? "What song is this? The answer is ready."
+                : "What song is this? Listens to whatever is playing in Gergur.");
+        }
+    }
+
+    private System.Windows.Forms.Timer? _songPulse;
+
+    /// <summary>The toolbar microphone pulsing for as long as a listen runs, the panel up or not; lit and still with animations off.</summary>
+    private void PulseSongButton(bool on)
+    {
+        if (!on || !SongPulse.MotionAllowed())
+        {
+            _songPulse?.Stop();
+            if (!_songButton.IsDisposed)
+                _songButton.GlyphColor = on ? Theme.Accent : Theme.Text;
+            return;
+        }
+        if (_songPulse is null)
+        {
+            _songPulse = new System.Windows.Forms.Timer { Interval = SongPulse.FrameMs };
+            _songPulse.Tick += (_, _) =>
+            {
+                if (_songButton.IsDisposed)
+                    _songPulse.Stop();
+                else if (Visible && WindowState != FormWindowState.Minimized)   // nobody to see it otherwise
+                    _songButton.GlyphColor = SongPulse.ButtonColor(Environment.TickCount64, Theme.Accent, Theme.Text);
+            };
+        }
+        _songButton.GlyphColor = Theme.Accent;
+        _songPulse.Start();
     }
 
     /// <summary>
@@ -1403,14 +1485,25 @@ public sealed class MainForm : Form
                 return;
             }
             site = NowPlaying.SiteOf(tab.Url);
-            _songButton.GlyphColor = Theme.Accent;
+            PulseSongButton(true);
             panel.SetAnswer(SongAnswer.Listening, site.Length > 0 ? "To the tab playing on " + site : "To the tab playing");
             var found = await session.Songs.IdentifyAsync(tab, DateTime.UtcNow);
             DebugLog.Write(found is null
                 ? "what song is this: nothing heard"
-                : $"what song is this: {(found.Song is { } song ? song.Title + " by " + song.Artist : "none")}, score {found.Score}, next best {found.RunnerUp}, of {found.Known} songs");
+                : $"what song is this: {(found.Song is { } song ? song.Title + " by " + song.Artist : "none")}{(found.ByShazam ? " (Shazam)" : $", score {found.Score}, next best {found.RunnerUp}, of {found.Known} songs")}");
+            var answer = SongAnswer.Of(found, session.Settings.LearnSongs || session.FillingSongLibrary);
+            if (found?.Song is { } named)
+            {
+                // Kept for the panel's list of earlier songs, only on this computer.
+                session.SongHistory.Add(new Music.HeardSong(named.Title, named.Artist, answer.Source, site, DateTime.UtcNow));
+            }
             if (!panel.IsDisposed)
-                panel.SetAnswer(SongAnswer.Of(found, session.Settings.LearnSongs || session.Settings.BuildSongLibrary), site.Length > 0 ? "Heard on " + site : "");
+            {
+                panel.SetHistory(session.SongHistory.Songs);
+                panel.SetAnswer(answer, site.Length > 0 ? "Heard on " + site : "");
+                if (!panel.Visible && !_songButton.IsDisposed)
+                    SongAnswerWaiting = true;
+            }
         }
         catch (Exception ex)
         {
@@ -1421,8 +1514,7 @@ public sealed class MainForm : Form
         finally
         {
             _identifying = false;
-            if (!_songButton.IsDisposed)
-                _songButton.GlyphColor = Theme.Text;
+            PulseSongButton(false);
         }
     }
 
@@ -1538,6 +1630,7 @@ public sealed class MainForm : Form
         _mediaPanel?.Dismiss();
         _phonePanel?.Dismiss();
         _songPanel?.Dismiss();
+        _pricePanel?.Dismiss();
         _mainMenu ??= new MainMenuFlyout();
         if (_mainMenu.Visible)
         {
@@ -1565,6 +1658,7 @@ public sealed class MainForm : Form
         _mediaPanel?.Dismiss();
         _phonePanel?.Dismiss();
         _songPanel?.Dismiss();
+        _pricePanel?.Dismiss();
         var panel = DownloadsPanel(_session);
         if (panel.Visible)
         {
@@ -1586,7 +1680,7 @@ public sealed class MainForm : Form
         if (_session is null || _closing || OpenedByAgent || IsPageFullScreen || !Visible
             || WindowState == FormWindowState.Minimized || GetForegroundWindow() != Handle)
             return;
-        if (_mainMenu is { Visible: true } || _mediaPanel is { Visible: true } || _songPanel is { Visible: true })
+        if (_mainMenu is { Visible: true } || _mediaPanel is { Visible: true } || _songPanel is { Visible: true } || _pricePanel is { Visible: true })
             return;
         DownloadsPanel(_session).ShowForNewDownload(this, _downloadsButton);
     }
@@ -1606,6 +1700,7 @@ public sealed class MainForm : Form
         _downloadsPanel?.Dismiss();
         _phonePanel?.Dismiss();
         _songPanel?.Dismiss();
+        _pricePanel?.Dismiss();
         _mediaPanel?.Dismiss();
         _historyPanel ??= new HistoryFlyout(
             () => session.History.TryRead(max: 200),
@@ -1626,6 +1721,7 @@ public sealed class MainForm : Form
         _historyPanel?.Dismiss();
         _mediaPanel?.Dismiss();
         _songPanel?.Dismiss();
+        _pricePanel?.Dismiss();
         DownloadsPanel(session).ShowFromButton(this, _downloadsButton);
     }
 
@@ -1644,6 +1740,7 @@ public sealed class MainForm : Form
         _mediaPanel?.Dismiss();
         _phonePanel?.Dismiss();
         _songPanel?.Dismiss();
+        _pricePanel?.Dismiss();
         if (_agentsPanel is null)
         {
             _agentsPanel = new AgentsFlyout(session.Agents.Snapshot, AgentTab, id => _ = ShowAgentTabAsync(id), AgentApiLine, OpenAgentsPage);
@@ -1705,6 +1802,7 @@ public sealed class MainForm : Form
         _mediaPanel?.Dismiss();
         _agentsPanel?.Dismiss();
         _songPanel?.Dismiss();
+        _pricePanel?.Dismiss();
         MarkDropSeen();
         PhonePanel(session).ShowFromButton(this, _phoneButton);
     }
@@ -1926,6 +2024,7 @@ public sealed class MainForm : Form
         return
         [
             new MenuAction("New tab", "Ctrl+T", () => { ClaimForPerson(); _ = NewTabAsync(); }, MenuGlyphs.NewTab),
+            new MenuSubmenu("New tab in profile", ProfilesMenuDetail, BuildProfilesMenu, MenuGlyphs.NewTab),
             new MenuAction("New window", "Ctrl+N", () => _ = NewWindowAsync(), MenuGlyphs.NewWindow),
             new MenuAction("Reopen closed tab", "Ctrl+Shift+T", () => { ClaimForPerson(); _ = ReopenClosedTabAsync(); }, MenuGlyphs.Reopen),
             new MenuSeparator(),
@@ -1938,7 +2037,7 @@ public sealed class MainForm : Form
             ]),
             new MenuSeparator(),
             new MenuAction("Bookmark this page", "Ctrl+D", ToggleBookmark, Glyphs.StarOutline),
-            new MenuSubmenu("Bookmarks", () => _session is { Bookmarks.Items.Count: > 0 and var count } ? count.ToString("N0", System.Globalization.CultureInfo.CurrentCulture) : null,
+            new MenuSubmenu("Bookmarks", () => ShownBookmarks is { Items.Count: > 0 and var count } ? count.ToString("N0", System.Globalization.CultureInfo.CurrentCulture) : null,
                 BuildBookmarksMenu, MenuGlyphs.Bookmarks),
             new MenuZoom(
                 () => (int)Math.Round((Tabs?.ActiveTab?.ZoomFactor ?? 1.0) * 100),
@@ -2033,10 +2132,10 @@ public sealed class MainForm : Form
             Checked = _settings.ShowBookmarksBar,
         });
         bookmarks.DropDownItems.Add(new ToolStripMenuItem("Manage bookmarks\tCtrl+Shift+O", null, (_, _) => OpenBookmarks()));
-        if (_session is { Bookmarks.Items.Count: > 0 })
+        if (ShownBookmarks is { Items.Count: > 0 } shown)
         {
             bookmarks.DropDownItems.Add(new ToolStripSeparator());
-            foreach (var bookmark in _session.Bookmarks.Items)
+            foreach (var bookmark in shown.Items)
             {
                 var item = new ToolStripMenuItem(Truncate(bookmark.Title, 60)) { ToolTipText = bookmark.Url };
                 var url = bookmark.Url;
@@ -2155,13 +2254,15 @@ public sealed class MainForm : Form
             // them has to be live in every one of them.
             session.Downloads.Changed += OnDownloadsChanged;
             session.Bookmarks.Changed += OnBookmarksChanged;
+            session.Profiles.Changed += OnProfilesChanged;
             session.Drop.Changed += OnDropChanged;
-            _bookmarksBar.SetBookmarks(session.Bookmarks.Items);
+            SyncBookmarksBar(force: true);
             UpdatePhoneButton();
             UpdateDownloadsButton();
             _pagePushTimer.Tick += (_, _) => PushToOwnPages();
 
             Tabs = new TabManager(session.Env, _hostPanel, session.Blocker);
+            Tabs.ResolveProfile = session.Profiles.Resolve;
             // Read as each view is built, by then the window knows whose it is.
             Tabs.IsAgentWindow = () => _openedByAgent;
             Tabs.IsHiddenWindow = () => _hiddenForAgent;
@@ -2312,7 +2413,7 @@ public sealed class MainForm : Form
         {
             // gergur:// names back into this install's own pages; anything else as it was.
             string url = InternalPages.Resolve(window.Tabs[i].Url) ?? window.Tabs[i].Url;
-            var tab = Tabs.AddSnapshotTab(new TabSnapshot(url, window.Tabs[i].Title));
+            var tab = Tabs.AddSnapshotTab(new TabSnapshot(url, window.Tabs[i].Title, window.Tabs[i].Profile ?? ""));
             if (i == window.ActiveIndex)
                 toActivate = tab;
         }
@@ -2482,7 +2583,7 @@ public sealed class MainForm : Form
         BeginInvoke(() =>
         {
             _closing = true;
-            _session?.SaveSession();
+            _session?.BeginQuit();
             Application.Restart();
         });
     }
@@ -2499,7 +2600,11 @@ public sealed class MainForm : Form
         _mediaPanel?.Dispose();
         _mediaTip.Dispose();
         _songPanel?.Dispose();
+        _pricePanel?.Dispose();
+        _songPulse?.Dispose();
         _songTip.Dispose();
+        _priceTip.Dispose();
+        _profileTip.Dispose();
         _watchGlow?.Dispose();
         if (_agentsPanel is not null && _agentsHookedTo is not null)
             _agentsHookedTo.Agents.Changed -= _agentsPanel.AgentsChanged;
@@ -2518,8 +2623,11 @@ public sealed class MainForm : Form
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         _closing = true;
+        // The app going as a whole closes every window: saved once, as it begins.
+        if (QuitsTheApp(e.CloseReason))
+            _session?.BeginQuit();
         // Saved before this window drops out of the list, so closing the last one
-        // still records what it was holding.
+        // still records what it was holding. Nothing once the app is quitting.
         _session?.SaveSession();
         _statusTimer.Stop();
         if (_tray is not null)
@@ -2533,6 +2641,7 @@ public sealed class MainForm : Form
             _session.Drop.ItemAdded -= OnDropItemArrived;
             _session.Downloads.Changed -= OnDownloadsChanged;
             _session.Bookmarks.Changed -= OnBookmarksChanged;
+            _session.Profiles.Changed -= OnProfilesChanged;
             _session.Drop.Changed -= OnDropChanged;
             if (_phonePanel is not null)
                 _session.Drop.Changed -= _phonePanel.DropChanged;
@@ -2806,9 +2915,48 @@ public sealed class MainForm : Form
                 System.Diagnostics.Process.Start(exe, $"--wait-restart {Environment.ProcessId}");
         }
         catch { }
-        // An engine-flag change applies to the whole app, so every window goes.
-        foreach (var window in _session?.Windows.ToList() ?? [this])
-            window.Close();
+        // An engine-flag change applies to the whole app, so every window goes, saved once.
+        if (_session is { } session)
+            session.QuitAll();
+        else
+            Close();
+    }
+
+    /// <summary>
+    /// Whether a window closing for this reason is the whole app going: Application.Exit or
+    /// Restart, or Windows ending the session. Not a close of one window (the person's, or a
+    /// WM_CLOSE from outside, which reads as TaskManagerClosing and may be one window of several).
+    /// </summary>
+    internal static bool QuitsTheApp(CloseReason reason)
+        => reason is CloseReason.ApplicationExitCall or CloseReason.WindowsShutDown;
+
+    /// <summary>
+    /// What a later launch sent down the single-instance pipe: --quit quits the app (every window
+    /// saved once, then closed), anything else is a url to open. A quit that arrives before the
+    /// first window is up, or as the window picked closes, is written down and dropped.
+    /// </summary>
+    internal static void OnInstanceMessage(string message)
+    {
+        if (!SingleInstance.IsQuit(message))
+        {
+            OpenExternalUrl(message);
+            return;
+        }
+        // On the pipe thread: the window is picked from a copy of the list taken under its lock,
+        // and may be closing or gone by the time it is asked.
+        if (AppSession.Current?.WindowInUse() is not { } window)
+        {
+            DebugLog.WriteAlways("quit asked for before any window was up; nothing done");
+            return;
+        }
+        try
+        {
+            window.BeginInvoke(() => AppSession.Current?.QuitAll());
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+        {
+            DebugLog.WriteAlways($"quit asked for as its window went; nothing done: {ex.GetType().Name}");
+        }
     }
 
     // ------------------------------------------------------------------ tab wiring
@@ -2828,7 +2976,9 @@ public sealed class MainForm : Form
             if (!_closing)
                 ShowMessage(Tab.CouldNotStartMessage(tab.NextBuildAttemptUtc, DateTime.UtcNow));
         };
-        tab.PageLoaded += (_, _) => _session?.History.Append(tab.Url, tab.Title);
+        // Without Glitch Deals' token: its full search page carries it in the address until it takes it out.
+        tab.PageLoaded += (_, _) => _session?.History.Append(Shopping.GlitchDeals.WithoutToken(tab.Url), tab.Title);
+        tab.PageLoaded += (_, _) => OnPricePageLoaded(tab);
         tab.DiscardedAfterHang += (_, _) =>
         {
             // Only for the page being looked at. Replaces the waiting message, which then has
@@ -2866,6 +3016,10 @@ public sealed class MainForm : Form
         {
             if (_session is null || !GoogleSignIn.IsThePersonsChoice(OpenedByAgent, tab))
                 return;
+            // Only the default profile's: that is where agents sign in, and an account chosen
+            // in another profile is signed in to in that profile alone.
+            if (tab.Profile.Length != 0)
+                return;
             string site = GoogleSignIn.SiteOf(choice.Url);
             if (site.Length == 0)
                 return;
@@ -2879,42 +3033,59 @@ public sealed class MainForm : Form
                 DebugLog.WriteAlways($"a Google account choice could not be remembered: {ex.Message}");
             }
         };
+        // A code the person applied at a checkout, for the price check's list of their codes.
+        tab.CodeApplied += (_, applied) => OnCodeApplied(tab, applied.Url, applied.Code);
         tab.PageRequest += (_, request) =>
         {
             if (PageServicesFor(tab) is { } services)
                 tab.PostToPage(InternalPages.Answer(request.Page, request.Json, services), request.Page);
         };
-        tab.DownloadStarted += (_, operation) =>
+        tab.DownloadStarted += (source, operation) =>
         {
             if (_session is null)
-                return;
-            var item = _session.Downloads.Track(operation);
-            item.TabId = tab.Id;
-            item.AgentKey = AgentServer.DownloadOwner(_openedByAgent, AgentOwnerKey, tab.DrivenWithin(AgentServer.DownloadDriverWindow, DateTime.UtcNow));
-            ShowMessage($"Downloading {item.FileName}…");
-            // After the engine's event has returned: the panel is a window, and showing one
-            // from inside a WebView2 handler is the kind of re-entry it throws on.
-            BeginInvoke(ShowNewDownload);
-            if (Tabs is { } manager
-                && (manager.IsSetAside(tab) || Tab.OnlyOpenedForADownload(tab.Opener is not null, tab.Url, tab.Title)))
             {
-                // Its view stays alive, out of sight, until the download is done with.
-                var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                item.Changed += (_, _) =>
+                // Not listed here: the engine's own flyout shows it instead (a window still
+                // starting), rather than the file downloading with nothing saying so.
+                DebugLog.WriteAlways($"a download started before the window was ready ({tab.Id}): left to the engine");
+                return false;
+            }
+            var item = _session.Downloads.Track(operation);
+            // Listed now, whatever follows: a failure past here is written down, and the file stays
+            // ours rather than being shown by the engine's flyout as well.
+            try
+            {
+                item.TabId = tab.Id;
+                item.AgentKey = AgentServer.DownloadOwner(_openedByAgent, AgentOwnerKey, tab.DrivenWithin(AgentServer.DownloadDriverWindow, DateTime.UtcNow));
+                ShowMessage($"Downloading {item.FileName}…");
+                // After the engine's event has returned: the panel is a window, and showing one
+                // from inside a WebView2 handler is the kind of re-entry it throws on.
+                BeginInvoke(ShowNewDownload);
+                if (Tabs is { } manager
+                    && (manager.IsSetAside(tab) || Tab.OnlyOpenedForADownload(tab.Opener is not null, tab.Url, tab.Title)))
                 {
+                    // Its view stays alive, out of sight, until the download is done with.
+                    var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    item.Changed += (_, _) =>
+                    {
+                        if (!item.IsRunning)
+                            finished.TrySetResult();
+                    };
                     if (!item.IsRunning)
                         finished.TrySetResult();
+                    // After the engine's event has returned, not inside it.
+                    BeginInvoke(() => _ = manager.SetAsideAsync(tab, finished.Task));
+                }
+                item.Changed += (_, _) =>
+                {
+                    if (!item.IsRunning && !_closing)
+                        ShowMessage($"Downloaded {item.FileName}");
                 };
-                if (!item.IsRunning)
-                    finished.TrySetResult();
-                // After the engine's event has returned, not inside it.
-                BeginInvoke(() => _ = manager.SetAsideAsync(tab, finished.Task));
             }
-            item.Changed += (_, _) =>
+            catch (Exception ex)
             {
-                if (!item.IsRunning && !_closing)
-                    ShowMessage($"Downloaded {item.FileName}");
-            };
+                DebugLog.WriteAlways($"a download was listed but not all of it shown ({tab.Id}): {ex.GetType().Name}");
+            }
+            return true;
         };
         tab.FindStatusChanged += (_, _) =>
         {
@@ -3164,6 +3335,8 @@ public sealed class MainForm : Form
     private void UpdateChrome(bool forceAddressBar = false)
     {
         var active = Tabs?.ActiveTab;
+        UpdateProfileChrome(active);
+        OnPriceTabShown(active);
         if (_notRespondingTab is not null && _notRespondingTab != active)
         {
             _notRespondingTab = null;
@@ -3186,7 +3359,7 @@ public sealed class MainForm : Form
         _addressPill.Secure = active?.CommittedUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) == true;
         _backButton.Enabled = active?.CanGoBack ?? false;
         _forwardButton.Enabled = active?.CanGoForward ?? false;
-        bool bookmarked = active is not null && _session?.Bookmarks.Contains(active.Url) == true;
+        bool bookmarked = active is not null && _session?.Bookmarks.For(active.Profile).Contains(active.Url) == true;
         _bookmarkButton.Glyph = bookmarked ? Glyphs.StarFilled : Glyphs.StarOutline;
         _bookmarkButton.GlyphColor = bookmarked ? Theme.Accent : Theme.Text;
         Text = active is null || string.IsNullOrWhiteSpace(active.Title) ? "Gergur" : $"{active.Title} - Gergur";
@@ -3202,11 +3375,12 @@ public sealed class MainForm : Form
 
     // ------------------------------------------------------------------ actions (shortcut router targets)
 
-    public async Task NewTabAsync(string? url = null)
+    /// <param name="profile">The browser profile it is in, the default one unless asked.</param>
+    public async Task NewTabAsync(string? url = null, string profile = "")
     {
         if (Tabs is null)
             return;
-        var creating = Tabs.CreateTabAsync(url ?? HomePage.Url);
+        var creating = Tabs.CreateTabAsync(url ?? HomePage.Url, profile: profile);
         // The new tab is the active one as soon as it exists, and its address bar is empty. Taking
         // focus only once its view had been built (seconds, on a cold engine) sent the first
         // keystrokes of a new tab nowhere.
@@ -3315,7 +3489,7 @@ public sealed class MainForm : Form
             return;
         ClaimForPerson();   // only a person opens a bookmark
         if (newTab)
-            await Tabs.CreateTabAsync(url, activate: false);
+            await Tabs.CreateTabAsync(url, activate: false, profile: _barProfile ?? "");
         else
             await NavigateActiveAsync(url);
     }
@@ -3350,6 +3524,7 @@ public sealed class MainForm : Form
             foreach (var tab in window.Tabs?.AllTabs ?? [])
                 _ = tab.ApplySettingsLiveAsync(session.Settings);
             window.UpdateStatus();
+            window.SyncPriceButton();
         }
     }
 
@@ -3537,7 +3712,7 @@ public sealed class MainForm : Form
         }
         try
         {
-            bool added = _session.Bookmarks.Toggle(active.Url, active.Title);
+            bool added = _session.Bookmarks.For(active.Profile).Toggle(active.Url, active.Title);
             ShowMessage(added ? "Bookmarked." : "Bookmark removed.");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -3547,9 +3722,10 @@ public sealed class MainForm : Form
         UpdateChrome();
     }
 
-    // Once a run, across every window: the box says why and what to do, and saying it again
-    // at every click would be a box to dismiss each time.
-    private static bool _toldBookmarksUnreadable;
+    // Once a run for each file, across every window: the box says why and what to do, and
+    // saying it again at every click would be a box to dismiss each time. Per file, since each
+    // profile has its own list and a second broken one deserves its own box.
+    private static readonly HashSet<string> _toldBookmarksUnreadable = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Says a bookmark change was not saved. An unreadable bookmarks file gets a box the
@@ -3558,15 +3734,14 @@ public sealed class MainForm : Form
     /// </summary>
     private void SayBookmarkNotSaved(Exception ex, string whenLocked)
     {
-        if (ex is not BookmarkStore.UnreadableException)
+        if (ex is not BookmarkStore.UnreadableException unreadable)
         {
             ShowMessage(whenLocked);
             return;
         }
-        ShowMessage("Bookmarks are not being saved this run: bookmarks.json could not be read.");
-        if (_toldBookmarksUnreadable)
+        ShowMessage($"Bookmarks are not being saved this run: {unreadable.FileName} could not be read.");
+        if (!_toldBookmarksUnreadable.Add(unreadable.FileName))
             return;
-        _toldBookmarksUnreadable = true;
         MessageBox.Show(this, ex.Message, "Gergur", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 

@@ -36,10 +36,17 @@ public sealed class AppSession
 
     /// <summary>Questions agents are waiting on the person for, shown in a bar across their windows.</summary>
     public AgentAsks Asks { get; } = new();
-    public BookmarkStore Bookmarks { get; } = new();
+    /// <summary>The person's own price tracker on this computer, for the price check (see "Price check" in CLAUDE.md).</summary>
+    public Shopping.GlitchDeals Deals { get; } = Shopping.GlitchDeals.ForThisInstance();
+
+    /// <summary>Every profile's bookmarks, each its own list (see "Profiles" in CLAUDE.md).</summary>
+    public ProfileBookmarks Bookmarks { get; } = new();
 
     /// <summary>The Google account the person signs in to each site with, learned from their own sign-ins.</summary>
     public GoogleAccountStore GoogleAccounts { get; } = new();
+
+    /// <summary>The profiles a tab can be in besides the default one (see "Profiles" in CLAUDE.md).</summary>
+    public ProfileStore Profiles { get; }
     public DownloadManager Downloads { get; } = new();
 
     /// <summary>Which tab the toolbar's now-playing control drives, across the person's windows.</summary>
@@ -49,7 +56,21 @@ public sealed class AppSession
     private readonly Lazy<Music.SongLibrary> _songLibrary = new(() => new Music.SongLibrary());
 
     /// <summary>The song recognizer: learns the person's songs, and says what a tab plays (<see cref="Music.SongListener"/>).</summary>
-    internal Music.SongListener Songs => _songs ??= new Music.SongListener(() => _songLibrary.Value, () => Settings.LearnSongs);
+    internal Music.SongListener Songs => _songs ??= new Music.SongListener(() => _songLibrary.Value, () => Settings.LearnSongs, service: SongService);
+
+    /// <summary>Shazam through SongRec, while the setting is on and SongRec is installed.</summary>
+    internal Music.Shazam SongService => _songService ??= new(() => Settings.ShazamSongs);
+
+    /// <summary>The songs "What song is this?" named, kept in the data folder (<see cref="Music.SongHistory"/>).</summary>
+    internal Music.SongHistory SongHistory => _songHistory ??= new(Path.Combine(Settings.DataDir, "songs", "heard.json"));
+    private Music.SongHistory? _songHistory;
+    private Music.Shazam? _songService;
+
+    /// <summary>
+    /// Whether the song library is filled from the internet now: not while Shazam answers, since
+    /// the library is then only its stand-in (hours of downloads for nothing).
+    /// </summary>
+    internal bool FillingSongLibrary => Settings.BuildSongLibrary && !SongService.Ready;
     private Music.SongListener? _songs;
     public DropStore Drop { get; } = new();
 
@@ -140,9 +161,10 @@ public sealed class AppSession
     /// </summary>
     public static AppSession? Current { get; private set; }
 
-    private AppSession(Settings settings, BrowserEnvironment env, RequestBlocker blocker, VpnTunnel vpn)
+    private AppSession(Settings settings, BrowserEnvironment env, RequestBlocker blocker, VpnTunnel vpn, ProfileStore profiles)
     {
         Settings = settings;
+        Profiles = profiles;
         StartedWith = settings.Clone();
         Env = env;
         Blocker = blocker;
@@ -156,8 +178,11 @@ public sealed class AppSession
         // A downloaded uBlock Origin Lite update takes over here, while no engine has its files open.
         if (settings.UBlockLite)
             Blocking.UBlockLite.PromotePending();
+        // A deleted profile's data goes here too, the one time nothing has it open.
+        var profiles = new ProfileStore();
+        profiles.RemoveDeletedData(BrowserEnvironment.UserDataFolder, Settings.DataDir);
         var env = await BrowserEnvironment.CreateAsync(settings);
-        return Current = new AppSession(settings, env, blocker, vpn);
+        return Current = new AppSession(settings, env, blocker, vpn, profiles);
     }
 
     private CancellationTokenSource? _songCatalogStop;
@@ -188,7 +213,7 @@ public sealed class AppSession
             try
             {
                 using var web = new Music.CatalogWeb();
-                var catalog = new Music.SongCatalog(_songLibrary.Value, () => Settings.BuildSongLibrary, web, Music.PreviewAudio.Decode,
+                var catalog = new Music.SongCatalog(_songLibrary.Value, () => FillingSongLibrary, web, Music.PreviewAudio.Decode,
                     progressPath: Path.Combine(Music.SongLibrary.DefaultFolder, "catalog.json"));
                 await catalog.RunAsync(TimeSpan.Zero, stop);
             }
@@ -232,27 +257,31 @@ public sealed class AppSession
     }
 
     /// <summary>
-    /// UI thread: loads a first download into the profile through any live tab. With none
-    /// (every tab asleep), the next view built loads it (UBlockLite.EnsureLoadedOnceAsync).
+    /// UI thread: loads a first download into each browser profile through one live tab of
+    /// it. A profile with none (every tab of it asleep) loads it with the next view built in
+    /// it (UBlockLite.EnsureLoadedOnceAsync).
     /// </summary>
     private void LoadUBlockNow()
     {
         MainForm[] windows;
         lock (_windowsLock)
             windows = _windows.ToArray();
+        var done = new HashSet<string>(StringComparer.Ordinal);
         foreach (var window in windows)
         {
             if (window.IsDisposed || window.Tabs is not { } tabs)
                 continue;
             foreach (var tab in tabs.Tabs)
             {
+                if (done.Contains(tab.Profile))
+                    continue;
                 CoreWebView2Profile? profile = null;
                 try { profile = tab.Core?.Profile; }
                 catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException) { }
                 if (profile is not null)
                 {
+                    done.Add(tab.Profile);
                     _ = LoadThenHandOverAsync(profile);
-                    return;
                 }
             }
         }
@@ -266,7 +295,7 @@ public sealed class AppSession
     private async Task LoadThenHandOverAsync(CoreWebView2Profile profile)
     {
         await UBlockLite.LoadNowAsync(profile, Settings);
-        if (UBlockLite.LoadedId is not null)
+        if (UBlockLite.IsLoadedIn(profile.ProfileName))
             HandOver();
     }
 
@@ -375,11 +404,47 @@ public sealed class AppSession
         Vpn.Stop();
     }
 
+    private QuitGate? _quitGate;
+    private QuitGate Gate => _quitGate ??= new QuitGate(WriteSession);
+
+    /// <summary>
+    /// Whether the whole app is quitting (a restart, Windows shutting down, --quit), as opposed
+    /// to the person closing one window, which leaves the rest open and the session without it.
+    /// UI thread only.
+    /// </summary>
+    public bool Quitting => Gate.Quitting;
+
+    /// <summary>Saves every window once, then no more: the windows closing after it keep it as it is.</summary>
+    public void BeginQuit() => Gate.BeginQuit();
+
+    /// <summary>
+    /// Quits the app: every window saved once, then every window closed, hidden ones included.
+    /// A window whose close throws is written down and the rest still closed; if any is left open,
+    /// the app runs on and saving starts again.
+    /// </summary>
+    public void QuitAll()
+    {
+        MainForm[] windows;
+        lock (_windowsLock)
+            windows = _windows.ToArray();
+        Gate.QuitAll(windows,
+            close: w =>
+            {
+                if (!w.IsDisposed)
+                    w.Close();
+            },
+            stillOpen: w => !w.IsDisposed,
+            failed: ex => Diagnostics.DebugLog.WriteAlways($"quitting: a window would not close: {ex.GetType().Name}: {ex.Message}"));
+    }
+
     /// <summary>
     /// Writes every open window to the session file. Called before a window drops
     /// itself from the list, so closing the last one still records what it held.
+    /// Nothing once the app is quitting (<see cref="QuitGate"/>).
     /// </summary>
-    public void SaveSession()
+    public void SaveSession() => Gate.Save();
+
+    private void WriteSession()
     {
         var session = SessionOf(_windows
             .Where(w => w.Tabs is not null)
@@ -414,8 +479,59 @@ public sealed class AppSession
             // The browser's own pages by their gergur:// name, not their path into this
             // install, which a moved or rebuilt Gergur no longer has.
             saved.Add(new SessionWindow(kept.Select(t => new SessionTab(
-                InternalPages.Identify(t.Url) is { } page ? InternalPages.AddressOf(page) : t.Url, t.Title)).ToList(), activeIndex));
+                InternalPages.Identify(t.Url) is { } page ? InternalPages.AddressOf(page) : t.Url, t.Title,
+                t.Profile.Length == 0 ? null : t.Profile)).ToList(), activeIndex));
         }
         return anyOfTheirs ? saved : null;
+    }
+}
+
+/// <summary>
+/// The rule of a whole-app quit, apart from any window so a test can count its saves. Each window
+/// saves on closing, and when the app goes as a whole they close one at a time, each save leaving
+/// out the ones already gone, so the last to close was the session: a restart came back with one
+/// window of several (2026-11-16). So a quit saves once as it begins and nothing after. UI thread only.
+/// </summary>
+internal sealed class QuitGate(Action save)
+{
+    public bool Quitting { get; private set; }
+
+    /// <summary>A window's own save: made unless the app is quitting.</summary>
+    public void Save()
+    {
+        if (!Quitting)
+            save();
+    }
+
+    /// <summary>Saves once, then no more.</summary>
+    public void BeginQuit()
+    {
+        if (Quitting)
+            return;
+        save();
+        Quitting = true;
+    }
+
+    /// <summary>
+    /// Begins the quit and closes every window, carrying on past one whose close throws. Any window
+    /// still open at the end means the app is not going after all, so saving starts again: otherwise
+    /// every later save of those windows would be dropped.
+    /// </summary>
+    public void QuitAll<T>(IReadOnlyList<T> windows, Action<T> close, Func<T, bool> stillOpen, Action<Exception> failed)
+    {
+        BeginQuit();
+        foreach (var window in windows)
+        {
+            try
+            {
+                close(window);
+            }
+            catch (Exception ex)
+            {
+                failed(ex);
+            }
+        }
+        if (windows.Any(stillOpen))
+            Quitting = false;
     }
 }

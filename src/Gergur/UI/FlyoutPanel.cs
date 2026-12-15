@@ -45,6 +45,12 @@ internal abstract class FlyoutPanel : Form
     private int _focusIndex = -1;
     private string? _tipShown;
     private bool _wasDown;
+
+    // The window in front that it was left up for, on another monitor, so it is judged once
+    // per change of the window in front, not on every tick; and, for a panel that takes the
+    // keyboard, that it lost it and is being watched for what comes to the front next.
+    private IntPtr _leftFor;
+    private bool _away;
     private int _fontDpi;
 
     protected FlyoutPanel()
@@ -142,6 +148,12 @@ internal abstract class FlyoutPanel : Form
 
     protected void AddSpot(HotSpot spot) => _spots.Add(spot);
 
+    /// <summary>Drops the spots laid out so far, for a panel that lays out again smaller to fit.</summary>
+    protected void DropSpots() => _spots.Clear();
+
+    /// <summary>The working area of the screen the panel drops on.</summary>
+    protected Rectangle Room => Screen.FromRectangle(_anchor).WorkingArea;
+
     protected bool IsHot(HotSpot spot) => ReferenceEquals(_hot, spot) || (_focusIndex >= 0 && _focusIndex < _spots.Count && ReferenceEquals(_spots[_focusIndex], spot));
 
     protected bool IsPressed(HotSpot spot) => ReferenceEquals(_pressed, spot);
@@ -172,6 +184,8 @@ internal abstract class FlyoutPanel : Form
                 Owner = owner;
             Show(owner);
         }
+        _leftFor = IntPtr.Zero;
+        _away = false;
         if (TakesFocus)
         {
             Activate();
@@ -239,6 +253,8 @@ internal abstract class FlyoutPanel : Form
     public void Dismiss()
     {
         _watch.Stop();
+        _leftFor = IntPtr.Zero;
+        _away = false;
         _tips.Hide(this);
         _tipShown = null;
         _focusIndex = -1;
@@ -250,6 +266,26 @@ internal abstract class FlyoutPanel : Form
         Hide();
         Dismissed?.Invoke(this, EventArgs.Empty);
     }
+
+    /// <summary>
+    /// A panel is shown and hidden for the life of its window, never closed: the window keeps
+    /// it in a field and shows it again, so one closed and so disposed under it threw the next
+    /// time it opened. Alt+F4 on a panel that has the keyboard closes it, and so does a
+    /// WM_CLOSE from anywhere (found that way, by a test harness). So a close asked for that
+    /// way only takes it down. Its window closing still closes it, as does the app ending.
+    /// </summary>
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (OnlyTakenDown(e.CloseReason))
+        {
+            e.Cancel = true;
+            Dismiss();
+        }
+        base.OnFormClosing(e);
+    }
+
+    /// <summary>The closes that only take a panel down: everything but its window or the app ending.</summary>
+    internal static bool OnlyTakenDown(CloseReason reason) => reason is CloseReason.UserClosing or CloseReason.None;
 
     /// <summary>Whether a click on the button this hangs from should open it, or is the click that just closed it.</summary>
     public bool JustDismissed => ClosedByThisClick(HiddenAtUtc, (_button as GlyphButton)?.PressOfThisClickUtc, DateTime.UtcNow);
@@ -296,7 +332,7 @@ internal abstract class FlyoutPanel : Form
             var at = Cursor.Position;
             // Its own button is left to its own click, which closes it: closing it here as
             // well would have the click reopen what it just closed.
-            if (!Bounds.Contains(at) && !_anchor.Contains(at) && !OverOwnedPopup(at))
+            if (!Bounds.Contains(at) && !_anchor.Contains(at) && !OverOwnedPopup(at) && !OnAnotherScreen(at) && !InOwnPage(at))
             {
                 Dismiss();
                 return;
@@ -304,16 +340,77 @@ internal abstract class FlyoutPanel : Form
         }
         _wasDown = down;
 
-        // Another application came to the front. The menu learns that by losing focus; the
-        // downloads panel never had it to lose.
+        // Another application came to the front. The menu learns that by losing focus, and is
+        // watched from then on in case it was left up; the downloads panel never had it to lose.
         if (!TakesFocus)
-        {
-            IntPtr front = GetForegroundWindow();
-            if (front != IntPtr.Zero && front != _owner.Handle && front != Handle && !IsOwnedByOwner(front))
-                Dismiss();
-        }
+            JudgeFront(ownWindowsKeepIt: true);
+        else if (_away)
+            JudgeFront(ownWindowsKeepIt: false);
         if (Visible)
             OnWatch();
+    }
+
+    /// <summary>What to do about the window in front (see <see cref="Judge"/>).</summary>
+    internal enum FrontCall { Nothing, Back, LeaveUp, Close }
+
+    /// <summary>
+    /// Another window came to the front: the panel stays up when it is on another monitor than
+    /// the panel (asked for 2026-11-15, with three monitors), and goes when it is on the
+    /// panel's own. Judged by where that window is, not by the pointer, and once per window:
+    /// a panel left up for an app on another monitor is not closed by the pointer coming back
+    /// to it. <paramref name="ownWindowsKeepIt"/>: Gergur's own windows in front leave it up (a
+    /// panel that never takes the keyboard); for one that does, they close it as before.
+    /// </summary>
+    internal static FrontCall Judge(bool none, bool leftForThis, bool itself, bool ours, bool ownWindowsKeepIt, Func<bool> onAnotherScreen)
+    {
+        if (none || leftForThis)
+            return FrontCall.Nothing;
+        if (itself || (ours && ownWindowsKeepIt))
+            return FrontCall.Back;
+        if (!ours && onAnotherScreen())
+            return FrontCall.LeaveUp;
+        return FrontCall.Close;
+    }
+
+    private void JudgeFront(bool ownWindowsKeepIt)
+    {
+        if (!Visible || _owner is null)
+            return;
+        IntPtr front = GetForegroundWindow();
+        bool itself = front == Handle;
+        bool ours = !itself && front != IntPtr.Zero && (front == _owner.Handle || IsOwnedByOwner(front));
+        switch (Judge(front == IntPtr.Zero, front == _leftFor, itself, ours, ownWindowsKeepIt, () => WindowOnAnotherScreen(front)))
+        {
+            case FrontCall.Back:
+                _leftFor = IntPtr.Zero;
+                break;
+            case FrontCall.LeaveUp:
+                _leftFor = front;
+                break;
+            case FrontCall.Close:
+                Dismiss();
+                break;
+        }
+    }
+
+    /// <summary>Whether a window is mostly on another monitor than the panel.</summary>
+    private bool WindowOnAnotherScreen(IntPtr window)
+    {
+        try
+        {
+            return !Screen.FromHandle(window).Equals(Screen.FromRectangle(Bounds));
+        }
+        catch (Exception ex) when (ex is ArgumentException or System.ComponentModel.Win32Exception)
+        {
+            return false;
+        }
+    }
+
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+        _away = false;
+        _leftFor = IntPtr.Zero;
     }
 
     /// <summary>Called on every tick of the watch while the panel is up, for a panel with its own reasons to go.</summary>
@@ -335,11 +432,48 @@ internal abstract class FlyoutPanel : Form
             return;
         if (OverOwnedPopup(Cursor.Position))
             return;
-        BeginInvoke(Dismiss);
+        // Judged by the window that took the keyboard, once it is in front, and watched from
+        // then on: left up for one on another monitor, it goes when one on its own comes next.
+        _away = true;
+        BeginInvoke(() => JudgeFront(ownWindowsKeepIt: false));
+    }
+
+    /// <summary>
+    /// Whether a click is on another monitor than the panel: a click there leaves it up. The
+    /// person asked for that (2026-11-15): with three monitors, using something on another one
+    /// closed the song panel or any other panel they had open. A click elsewhere on the
+    /// panel's own monitor still closes it. Asked only when a click lands outside the panel.
+    /// </summary>
+    private bool OnAnotherScreen(Point at)
+        => OnAnotherScreen(Bounds, at, Screen.AllScreens.Select(s => s.Bounds).ToArray());
+
+    /// <summary>
+    /// The rule itself: the point is on a monitor and the panel's middle is on another one.
+    /// A point on no monitor (between them) is not "another": the panel goes as before.
+    /// </summary>
+    internal static bool OnAnotherScreen(Rectangle panel, Point at, IReadOnlyList<Rectangle> screens)
+    {
+        var middle = new Point(panel.Left + panel.Width / 2, panel.Top + panel.Height / 2);
+        int pointOn = -1, panelOn = -1;
+        for (int i = 0; i < screens.Count; i++)
+        {
+            if (pointOn < 0 && screens[i].Contains(at))
+                pointOn = i;
+            if (panelOn < 0 && screens[i].Contains(middle))
+                panelOn = i;
+        }
+        return pointOn >= 0 && panelOn >= 0 && pointOn != panelOn;
     }
 
     /// <summary>A submenu this panel opened (a ToolStripDropDown) is under the point.</summary>
     protected virtual bool OverOwnedPopup(Point screen) => false;
+
+    /// <summary>A panel that stays up while the person clicks in its own window's page (below its button).</summary>
+    protected virtual bool StaysForPageClicks => false;
+
+    private bool InOwnPage(Point at)
+        => StaysForPageClicks && _button?.FindForm() is { IsDisposed: false, Visible: true } window
+            && window.Bounds.Contains(at) && at.Y > _anchor.Bottom;
 
     private bool IsOwnedByOwner(IntPtr window)
     {

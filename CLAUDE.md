@@ -388,6 +388,23 @@ wakes it. The user's browsing is personal: read what the task requires, nothing 
   its tab strip, any keyboard shortcut in it, a link from another app landing in it, or a
   tab dragged in from their own window. Otherwise dragging all their tabs into an agent
   window emptied their own, which saved as nothing while the tabs lived on unsaved.
+- The app quitting as a whole saves every window once, as it begins, and nothing after
+  (`AppSession.BeginQuit`, `Quitting`, `QuitAll`): Restart now, the engine's own restart,
+  Application.Exit or Windows ending the session (`MainForm.QuitsTheApp`), and
+  `Gergur.exe --quit`, which asks the running one down the single-instance pipe
+  (`SingleInstance.QuitMessage`, `MainForm.OnInstanceMessage`). Each window saves on closing
+  as before, and before this every one of them did: windows closed one at a time, each save
+  left out the ones already gone, and the last to close was the session. A restart came back
+  with one window of several (2026-11-16, and the in-app Restart now did the same). The person
+  closing one window still leaves it out, as meant. A WM_CLOSE from outside reads as one window
+  (`TaskManagerClosing`), so a script closing Gergur window by window still loses windows: restart
+  with `Gergur.exe --quit`, whose exit code is 0 once handed over and 1 when none is running or it
+  could not be told (a quit before the first window is up, or as its window goes, is logged and
+  dropped). Any process of the person's can send it, as it can close the windows: it saves first.
+  The rule is `QuitGate` (a window whose close throws is logged, the rest still closed, and if any
+  is left open saving starts again), counted in `QuitSavesOnceTests`; the wiring is pinned. Not
+  covered: Windows cancelling its shutdown after a window began the quit leaves saving off for
+  that run. Not yet run live.
 - History, Downloads, Bookmarks, Settings and Agents are pages in a tab (`Assets/history.html`,
   `downloads.html`, `bookmarks.html`, `settings.html`, and the new tab page `home.html`), shown in the
   address bar as `gergur://history` and so on, which can also be typed, and saved in the
@@ -438,6 +455,27 @@ wakes it. The user's browsing is personal: read what the task requires, nothing 
   was not worth finding out with somebody's file. The exception is its window closing,
   which disposes it with everything else. A new window that shows a page first, or that
   its opener wrote into (a report, a print view), is not treated as empty.
+- The engine's own download flyout is hidden by taking each download over
+  (`Tab.OnDownloadStarting`, `Handled = true`). The person saw it show instead of ours
+  "sometimes" (2026-11-15), cause not found: the log had nothing on it. The likeliest, found by
+  reading: a tab moving between windows has nobody listening from `DetachOwnerHandlers` (in
+  `TabManager.ReleaseAsync`) until the new window's `WireTab`, across awaits a slow wake of the
+  tab beside it stretches to seconds. A download starting with nobody listening is now held by
+  the engine's deferral until a window takes the tab (`Tab.ListenerWait`, 10 s,
+  `WaitForListenerAsync`), and only then left to the engine; the wait ends early when the view
+  goes. The window's listener answers whether it listed the file (`Tab.DownloadListener`):
+  false (a window still starting, `_session` not set) leaves it to the engine's flyout, and once
+  listed a failure further on is written down without the flyout showing it twice. The engine's flyout, when it opens within 15 s of the tab taking a
+  download over and with none left to the engine since, is closed after its event has returned
+  as a second list of the same file (`Tab.ClosesEngineFlyout`, `CloseEngineFlyoutIfOurs`, from
+  `IsDefaultDownloadDialogOpenChanged`); any other time it is left open, as it may be the only
+  thing saying a file is downloading. Every way a download is left to the engine is written to
+  the log without its address: nobody listening after the wait, the handler throwing, a new
+  window the engine opened itself, a window not ready yet, the view going while it waited, and
+  the flyout opening at all, with what was done and how
+  long since our last download. Another candidate not ruled out: Ctrl+J, the engine's own key
+  for its flyout, which Gergur's shortcuts also use; the log would show it as "no download of
+  ours". Not verified live: the next time it shows, the log says which it was.
 - The bookmarks bar is drawn by hand (`BookmarksBar`), not a page, so it costs a window
   handle rather than a renderer. Ctrl+Shift+B toggles it, Ctrl+Shift+O opens the
   bookmarks page. The status bar shows only what changes: engine memory and renderer
@@ -490,6 +528,23 @@ wakes it. The user's browsing is personal: read what the task requires, nothing 
   url as it is, so a shared link brings its own `&` and its own parameters, and a
   last-wins parse lets a link decide who is paired. Same reason `SharedValue` reads
   to the end of the query rather than splitting it.
+- A file the phone takes (`/file/<id>`) is answered a part at a time when asked
+  (`DropServer.ByteRange`, `WriteFileAsync`): one `bytes=` range is a 206 with its
+  Content-Range, one past the end a 416, several or a malformed one the whole file, and every
+  answer says `Accept-Ranges: bytes` and its type by extension (`MediaTypeFor`: video, photos,
+  audio, pdf, text; anything else application/octet-stream, never html or svg; nosniff kept).
+  Disposition stays attachment. A file being sent lifts the request's ten minute total and is
+  bounded by its stall timer. Asked for on 2026-11-15: an MP4 of 214 MB sent from the PC "would
+  not load" on the phone, while it came whole from the drop in half a second here; iPhones ask
+  for video by ranges, and every range was answered with the whole file as an unnamed type.
+  That cause is inferred: not tried on the phone. HEAD is not served (404), as before.
+- Pairing does not expire: the key stays until New key, and the drop page (home screen icon
+  included) asks again every 4 s and when shown. It used to say "Reopen this page from the
+  pairing link" on any failed load, a PC out of reach included, so the person paired again every
+  time the connection dropped (2026-11-23). Now only a 403 says to pair again; out of reach says
+  it is still trying (`DropPage.harness.js`, from `DropPageTests`). The link names the PC by its
+  address on the network, so a router handing the PC another address does break it: a reserved
+  address for the PC in the router keeps it. Not tried on the phone.
 - `/share?k=&text=` is the share-sheet endpoint and `/setup?k=` explains how to build
   the Shortcut. `/share` is a GET that changes state, which is deliberate: an iOS
   Shortcut is one action for a GET, there is no ambient authority to forge, and the
@@ -686,6 +741,18 @@ wakes it. The user's browsing is personal: read what the task requires, nothing 
     (`AddFileFromPath` moves its source), off the UI thread, 1 GB each at most. The
     button gets a dot for things from the phone since the panel was last opened in any
     window (`AppSession.DropSeenUtc`) and is dim while the drop is off.
+  - Using another monitor leaves a panel up (asked for 2026-11-15: a click on another of the
+    three monitors closed the song panel and the rest). A click outside it closes it only when
+    the click is on the panel's own monitor (`FlyoutPanel.OnAnotherScreen`, by the panel's
+    middle; a point on no monitor counts as its own). Another app coming to the front, or the
+    menu losing the keyboard, is judged by the monitor that app's window is on, once per window
+    in front (`FlyoutPanel.Judge`): left up for an app on another monitor, so the pointer coming
+    back does not close it, and closed when an app on its own monitor comes next. Unit tested;
+    not tried by hand.
+  - A panel is never closed, only taken down (`FlyoutPanel.OnFormClosing`): its window keeps it in
+    a field and shows it again, and Alt+F4 on a panel with the keyboard, or a WM_CLOSE from
+    anywhere (a test harness, found that way), disposed it, and the next open threw. Its window
+    closing, or the app ending, still closes it (`OnlyTakenDown`).
   - Verified: renders of every panel, unit tests, and the hidden-desktop harness (46
     checks: placement on all three monitors, the phone panel's keyboard: letters and Space
     go into its box, Enter sends and lists it, Tab out and typing back, Esc). That run
@@ -1188,6 +1255,365 @@ point (every visible, uncloaked, unminimised window of it and its engine process
 every 50 ms). Not seen live: the quiet return's answer (the browser finished it within
 milliseconds, before a call could arrive), nor any of it against Google.
 
+### Profiles
+
+The person asked to be signed in to the same site as two accounts at once (Claude, Gmail), per
+tab, like Firefox's containers. A tab is in one browser profile for its life (`Tab.Profile`,
+the empty string for the default one); each profile has its own cookies, site data, cache and
+saved passwords, as the engine keeps them (`CoreWebView2ControllerOptions.ProfileName`, set in
+`BrowserEnvironment.CreateWebViewAsync`; the default profile is built exactly as before).
+
+- The list is `profiles.json` in the data folder (`Data/ProfileStore.cs`): an id (`p-` and 8
+  hex digits, the engine's profile name, never changed or reused), a name and a colour. Same
+  rule as the bookmarks: a file that cannot be read is never written over, and its tabs keep
+  their profile meanwhile (`Resolve`).
+- Opened from the + button's right-click, a tab's right-click ("New tab in X", "Open this page in
+  profile", which opens it beside and closes the old one once the new one has its page,
+  `ShouldCloseAfterReopen`), and the main menu's "New tab in
+  profile". Ctrl+T and agents' tabs are in the default profile. A popup is in its opener's
+  (`CreatePopupTabAsync`). A tab in a profile is underlined in its colour on the strip.
+- The profile button (a person glyph left of the menu button) is in the colour of the profile
+  of the tab in front, says its name, and opens the same list as the + button's right-click.
+  While a profile's tab is in front, the toolbar, bookmarks bar and tab strip are tinted with
+  its colour (`UpdateProfileChrome`, `Blend`: 24% into the toolbar, 16% into the strip, so
+  even yellow stays dark under the light text). The colour is any colour, picked on the
+  settings page (a colour input, the palette offered as suggestions).
+- The right-click menus close on a click anywhere else, the page included (`MenuDismiss`): a
+  ToolStripDropDown never sees a click on the page, which is the engine's process, and stayed
+  open over it (the person found that annoying). Not verified live: a real click cannot be
+  made on the hidden desktop; `ShouldClose` is tested.
+- These menus are placed by `MenuPlacement` (`ShowOnOwnScreen`): from the profile button,
+  hanging from its right edge as the toolbar panels do; from a right-click, at the point,
+  leftward or upward where it would not fit (`AtPoint`). Shown at the button's left corner,
+  WinForms slid the menu onto the person's next monitor.
+- Kept in the session (`SessionTab.Profile`, null for the default) and on the reopen stack. A
+  tab of a profile deleted since comes back in the default one.
+- Managed on the settings page (Profiles): add, rename, recolour, delete. Deleting closes its
+  tabs and records its id; its data folder (`EBWebView\WV2Profile_<id>`, measured) is removed
+  at the next start, before the engine is created (`RemoveDeletedData`), since the engine holds
+  it open until then.
+- uBO Lite is installed per profile, so it is loaded into each one its first view is built in
+  (`UBlockLite.EnsureLoadedOnceAsync`, keyed by profile name), and YouTube is handed to it per
+  profile (`IsLoadedIn`).
+- Bookmarks are per profile, each its own list (the person asked for them to be completely
+  different): `ProfileBookmarks`, the default's in `bookmarks.json` as always, a profile's in
+  `bookmarks-<id>.json` beside it. The bar, the star, Ctrl+D, the menu's Bookmarks list and the
+  bookmarks and new tab pages use the profile of their tab (the bar and star the tab in front,
+  `SyncBookmarksBar`, refilled when that profile changes), and a bookmark or a page tile opened
+  in a new tab opens in that profile. A deleted profile's file goes at the next start with its
+  data (`RemoveDeletedData`).
+- Saved passwords are per profile (the engine's), so a login saved in one does not fill in
+  another. Google accounts remembered for sites (`google-accounts.json`) are learned from and
+  used in the default profile only: a pick in another profile is that profile's sign-in.
+- The agent API lists each tab's `profile` (its name, null for the default) and `/open` takes
+  `profile` by name, any case, "Default" or empty for the default (`AgentServer.ProfileIdFor`);
+  a name that is not one is a plain 404 that lists nothing, since the names are the person's.
+
+The address bar sends a bare host to https, except one on this machine or the home network
+(`UrlHeuristics.IsLocalHost`: an IP address, localhost, .local, .lan, .home, .home.arpa,
+.internal, .localhost), which goes to http as in other browsers. The person's router page,
+typed as its address, was refused as "not secure": the router serves http only. Tested in
+`UrlHeuristicsTests`; not tried against a real router. A bare IPv6 address is still taken as
+a search, as before.
+
+A bare name typed into the address bar that does not exist is tried once more on www. of it
+(`UrlHeuristics.WwwAlternative`, `Tab.ArmWwwRetry`, `WwwRetryFor`), as other browsers do: the
+person typed mixamo.com and got nothing, since only www.mixamo.com has an address (measured
+2026-11-15: the engine answers `HostNameNotResolved`), and had to search for it and click the
+result. Only the navigation the typed text started (`Tab.ClaimWwwRetry`: the first start to
+that address within 10 s, anything else disarms it), only for a name not found, once, never
+for a local name, and not if anything else started in the tab before the retry runs. Unit
+tested; not run against the engine. Measured with the vpn off only: through the tunnel a
+missing name may fail with another status, and then nothing is retried. The same report named deepseek.com,
+which loaded in under a second, twice, in a hidden agent window with the vpn off; that cause
+is not known.
+
+Verified live on 2026-11-14 (`scratchpad/profilelive`, a test instance on a hidden desktop, a
+local site that echoes the cookies it gets): a Work tab saw none of the default tab's
+localStorage or cookies and the reverse; the site got only each profile's cookie; a link with
+target=_blank opened in Work and saw Work's storage; an unknown profile refused; uBO Lite loaded
+twice, once per profile; the strip underlines the Work tabs. Then restarted with Work deleted:
+its folder was gone before the engine started and its tabs came back in the default profile.
+Not verified live: the right-click menus and the settings page section (their code paths are
+the store and the tab manager, which are tested), and a real site's sign-in in two profiles.
+
+### Price check
+
+The person asked for a Honey-style price panel: on a shop's product page, the price history and
+how the price compares with other stores. The data is Glitch Deals, the person's own price
+tracker, a separate Python program (`python -m glitchdeals serve`, its README's "serve" section is
+the contract), not part of this repo. Gergur's side (`Shopping/`, `UI/PriceFlyout.cs`,
+`UI/MainForm.Prices.cs`):
+
+- `Settings.PriceCheck`, off by default, Privacy, refused over the API (`DialogOnly`): while on,
+  every shop page the person looks at is handed to Glitch Deals, which keeps it. Applies at once
+  (`SyncPriceButton`, from `ApplyLiveSettings`).
+- A tag on the toolbar (`_priceButton`, beside the song microphone), only while the setting is on
+  and only in the person's windows (`PriceButtonShown`); whether it shows is kept in
+  `_priceShown`, never read from `Control.Visible` (false until a window is first shown, which
+  had an agent's window reading pages, caught live).
+- The page in front, once loaded, https, on the web (`IsShopAddress`: not loopback, not an
+  address by number, a name with no dot, nor a .local, .lan, .internal or .home.arpa name;
+  .localhost stays readable for the test instance), and the person's own (`PersonsPage`: not a
+  tab an agent opened or scripted, even in the person's window), is read by
+  `ProductPage.ReadScript` in the page's own world (schema.org Product JSON-LD; else on
+  Amazon's own country domains, which publish neither, its page: `#productTitle`, the price
+  input or else the price to pay (never a struck-through list price, at most 40 characters),
+  the currency by domain unless the shown price carries another's symbol (a visitor abroad:
+  then no currency), the barcode only when its UPC, EAN, GTIN or ISBN-13 row holds exactly one
+  (a hyphenated ISBN-13 read without hyphens), the ASIN; anything throwing falls through; else
+  Open Graph product tags). Written from the Glitch Deals session's reading of one real
+  amazon.com page; tested on made-up pages of that shape, not on Amazon itself) through `Tab.HearAsync`, cut to clean values (`ProductPage.Parse`), and looked up
+  without comparing: Glitch Deals records the price and answers the history and a verdict.
+  Nothing leaves the computer for that, but Glitch Deals keeps the page's address, sent without
+  its fragment and cut to 2048 characters (`GlitchDeals.ForService`; the query stays, shops tell
+  models apart by it).
+- A page is one page by its address but for the fragment (`SamePage`): an anchor such as
+  #reviews keeps what is known. A page with no product yet is read again twice, 1.5 s apart
+  (shops adding their product data after the load). A tab that moved to a new address without
+  loading (a shop changing pages in place) is read after 1.5 s, and a product equal to the one
+  before is not taken for the new page's unless the path is the same once the reads run out
+  (`Settle`: a ?ref= or ?color= on the same product keeps it; at another path no price beats one
+  recorded under the wrong address). A lone "." before three digits ("19.999") is no price for
+  the same reason (`ProductPage.PriceOf`).
+- Everything after an await checks it is still for the page in front and still the person's
+  (`Current`, which rechecks `Readable`: a tab an agent takes over after it was read sends nothing
+  more, Compare prices included), the comparison's last update too: the tab may be on another
+  product, or the window closing. The service's names, stores and notes are cut to one printable
+  line, currencies to a three-letter code, and store links to http or https of at most 2048
+  characters (`GlitchDeals.Parse`). Whether it is running is looked at most every 2 s
+  (`GlitchDeals.Running`), as the panel asks on the window's thread: its files are there and
+  something listens on its port, read from the system's own table, no connection made
+  (`ListeningOnLoopback`). Its port file outlives a crash or a reboot, and with the files alone
+  the panel took it for running and never offered Start (2026-11-18).
+- The panel: the name, the page's price, the verdict ("Good price, 16% under typical", only when
+  the service says it is comparable), a line of the history, the lowest seen, up to five offers
+  (a click opens the store's page in a new tab in the tab's profile; only http and https), the
+  service's notes, Compare prices and Open Savings page. A dot on the tag for a good price or the
+  lowest seen (`PriceAnswer.WorthADot`).
+- Per unit, when Glitch Deals knows the sizes (fields added on its side 2026-11-15, all
+  optional, init properties so older answers read as before): under the price "$1.22 / oz,
+  9 oz" (`PriceText.UnitLine`; a count reads "/ item"), an offer of another size "3 oz, about
+  $11.91 for your 9 oz" (`ScaledLine`, from `comparePrice`; nothing when the sizes cannot be
+  compared), the typical "for 9 oz" (`typical.forSize`), and a cheaper store scaled to the
+  page's amount "About $0.50 less for the same amount at Shop" (`CheaperLine`,
+  `cheaperAt.scaled`; the saving first, since each row is one 308 px line cut with an
+  ellipsis, so a long store name is what goes). A unit price under a dollar keeps up to four
+  decimals (`UnitMoney`). The lines are measured against the row in the tests (Segoe UI 8.5 at
+  96 dpi). A new field of the wrong type fails the whole answer ("did not answer"): the types
+  are the service's contract, so that is its bug, shown rather than guessed around. An offer whose link opens Google's list of stores rather than the store
+  (`direct: false`) says "Google's store list" under it (`PriceText.OfferDetail`); offers keep
+  the service's order, cheapest for the page's amount first. Links the service names are
+  read into `PriceAnswer.Links` (at most 3, http or https only) and not shown: on 2026-11-15
+  the person asked for the panel to keep to what matters, with one button out, and the Savings
+  page has them. The panel's only ways out are its offer rows and Open Savings page
+  (`ThePanelHasOneWayOutBesidesItsOffers`). Sizes and units are cut to 24 characters. Not seen
+  drawn: the panel with the per-unit lines has not been photographed.
+- Amazon's price history (asked for 2026-11-15, through the Glitch Deals session): on an
+  Amazon page, Compare prices also has Glitch Deals fetch camelcamelcamel's page for the ASIN
+  (never on a plain lookup), answered as `amazonHistory` and read into `AmazonHistory`: one line
+  per kind of seller (amazon, new, used; unknown kinds and empty lines dropped), its page kept
+  only when it is camelcamelcamel's over https. The panel says "25% under Amazon's average
+  ($14.62)" or "Near Amazon's lowest ever ($8.38, Feb 2022)" (`PriceText.AmazonLine`, from
+  `verdict.vsAmazonAveragePct` and `nearAmazonLow`), which is all the panel shows of it: the
+  table of lows, highs and averages and camelcamelcamel's page were taken off the panel the same
+  day at the person's word and are on the Savings page only. Its chart
+  image is not shown: loading it would tell camelcamelcamel's chart server the product each time
+  the panel opens; the full search page shows it. Open Savings page on an Amazon page adds
+  `&asin=` and, off amazon.com, `&amazon=<domain>` (`GlitchDeals.AmazonPart`, `AmazonDomainOf`;
+  an ASIN is ten letters and digits, sent in capitals; the domain one of Amazon's own stores,
+  `GlitchDeals.AmazonStores`, the list the page reader uses, held together by a test). All of it
+  shows only when the verdict is comparable and a currency is known (the history's, else the
+  page's; `PriceText.AmazonShown`), and the verdict line reads only Amazon's own line, never a
+  third-party seller's. Dates come as camelcamelcamel writes them ("Feb 13, 2022") and read as
+  a month; any other text is shown as given. Not seen drawn.
+- Amazon's price range on the panel (asked for 2026-11-15: camelcamelcamel "on the widget
+  without opening the full page"): on an Amazon page the plain lookup answers `amazonRange`
+  (lowest and highest with their dates, average, today's price and its `position` 0..1,
+  `vsAveragePct`, `atLowest`), which Glitch Deals fetches from camelcamelcamel by the ASIN in the
+  background, once per product every 12 hours (30 minutes after a failure). So with Price check on,
+  every Amazon product page looked at sends its ASIN to camelcamelcamel through Glitch Deals; the
+  setting's description says so. `amazonHistoryPending` true is asked after again every second,
+  20 times at most, plain lookups only (`FollowAmazonHistoryAsync`), the panel saying "Reading
+  Amazon's price history..." meanwhile. Read by `GlitchDeals.CleanRange` (positive ends, the
+  lowest not above the highest, an average outside them dropped, the position cut to 0..1; its
+  page and chart addresses not read at all). Drawn as a bar (`PaintRange`): its seller kind over
+  it, a tick at the average, the part up to today in the accent and a dot at today, green at its
+  lowest, "Low $23.80, Jan 2025" and "High $40.00, Jun 2026" under its ends, then "24% below
+  Amazon's average of $34.01" or "Near its lowest on Amazon" (`PriceText.RangeLine`). Shown when a
+  currency is known, comparison or not, since it is the product's own history by its ASIN; it
+  replaces the single Amazon line above. Rendered off screen from the real panel and looked at;
+  not seen in the person's Gergur against the real service.
+- Start Glitch Deals (asked for 2026-11-15, "foolproof"): while it is not running, the panel says
+  so on any page, a page with no product included, and its first button reads Start Glitch Deals
+  in place of Compare prices (`MainForm.ViewOf`, `PriceView.ServiceDown`). The click runs Glitch
+  Deals' own starter, `start.vbs` beside its token, which it rewrites each time it starts and
+  which starts it with no window unless it is already up (a second copy cannot bind its port):
+  `wscript.exe //B //NoLogo start.vbs` from its folder, no window (`GlitchDeals.StartAsync`), then
+  /health is asked every 0.5 s for 20 s, and the page in front is looked up once it answers.
+  Gergur never writes the starter. With none there (it never ran on this machine) the panel says
+  to run `python -m glitchdeals start` once in its folder; a start that does not answer says it
+  did not start. A checkout keeps Try codes first (its page's own codes need no Glitch Deals), and
+  while it is down Start Glitch Deals is the second button and a line says it is not running
+  (`PriceView.CheckoutDownStatus`); the person found no Start on their cart (2026-11-16), since
+  Try codes had taken the only place it went. While it runs, a line above the buttons says what it is doing, from GET /status
+  read as the panel opens: "Running in the background. 12 of 250 searches used"
+  (`PriceText.StatusLine`, `GlitchDeals.ParseStatus`). Tested with stand-ins, a stand-in starter
+  run through Windows Script Host included; the panel rendered off screen. Not run against the
+  real starter from Gergur.
+- Coupons, codes and welcome offers (asked for 2026-11-16, through the Glitch Deals session and
+  then by the person here: "all of them"). Everything stays on this computer except what Glitch
+  Deals itself sends (each store's name to Slickdeals, at most once every 6 hours, on product
+  pages that show a price; disclosed in Settings).
+  - Page texts: up to six short shown texts that read as a coupon ("Save $5.00 with coupon") and
+    six that read as a welcome discount ("15% off your first order") go with every lookup as
+    `pageCoupons` and `pageSignups` (`Checkout.TextsScript`, `PageTexts`). An inline bit is
+    joined to what holds it; never a whole block or the page body (found live: a small page's
+    body went as one text).
+  - The answer's new parts are cleaned in `GlitchDeals.Parse` like the rest: offers' `seller`,
+    `pageCondition`, `shipping`, `saleEnds` (a YYYY-MM-DD day only), `quoteOnly`, `priceInCart`,
+    `googlePrice`, `priceMismatch`; `pageCoupons`, `storeCodes`, `yourCodes`, `tryCodes` (five at
+    most), `signupOffers`, `yourSignups`. A code is kept only as stores print them, 3 to 30
+    letters, digits, - or _, upper case (`GlitchDeals.CleanCode`, Glitch Deals' own rule): only
+    such a code is ever typed into a page. `storeCodesPending` is asked after like Amazon's
+    history (`StillReading`).
+  - The panel: an offer whose price is not one to buy at (quote only, price in cart, a size
+    mismatch, out of stock) goes last, dim, a quote or mismatch struck through, and says why
+    first (`PriceText.OfferDetail`). "Coupons on this page" with the price after each or "terms
+    apply"; "Codes for this store, not checked": the person's that worked first, then theirs,
+    then posted ones for this product, then others, never one that failed for them; a click
+    copies the code and opens nothing (`CodeRows`). "Welcome offer": the page's, which accounts
+    were used here, and "Note an account you used here..." (a plain box; `POST /signups`). It
+    signs up for nothing. The panel still opens pages only from an offer row and Open Savings
+    page.
+  - A checkout is a shop page with no product but a promo code box (`Checkout.LookScript`): it
+    is looked up by its address alone (no name, no price, never compared) for the store's codes,
+    and the panel says "Checkout at <host>", how many codes there are to try, and has Try codes
+    in place of Compare prices (`MainForm.ViewOf`, `PriceView.Checkout`).
+  - Try codes (`MainForm.TryCodesAsync`), the person's click only: each code typed into the
+    checkout's own code box with the framework's value setter and applied with that box's own
+    Apply button, the total read until it changes or the store refuses the code (8 s at most),
+    the code before removed with its own Remove first, and the one that took most off put back
+    at the end (`Checkout.Best`). Each result goes to Glitch Deals (`POST /codes`, worked true or
+    false) so a refused code is not tried again. It will not start with a code applied or typed
+    in the box already (`Checkout.WontStart`), so the person's own is never touched. A refusal
+    counts only when the words near the box are new (`Checkout.RefusedNow`: many stores leave
+    the last "invalid" up until they answer the next code; found by review). It removes only a
+    code the page still shows as the one it typed (`Checkout.Ours`), waits for the total to come
+    back before the next, stops when the total moves by itself, the page changes or another tab
+    is put in front, and says so when the best code could not be put back or one of its codes is
+    still applied when it stops. A store that hides the box once a code is applied, or does not
+    name the code near it, gets one code tried and that one left on, said so.
+  - What it never presses: buttons are found by their words near the box, never a link, and
+    never past an area that holds another box (a gift card's Apply sat one level up on the test
+    page); a button that reads as ordering, paying or going on (place, order, pay, checkout,
+    continue, buy, confirm, complete, next, proceed, review) is refused even when it says apply.
+    A button that submits a form (a plain button or submit in a form) is pressed only when that
+    form is the code box's own and holds no other box and nothing that reads so: pressing one
+    in the order form submits the order (found by review; run live). It never presses Enter in
+    the box, and never types into a box that reads as a gift card, voucher, store credit,
+    balance, reward or points box, card number, security code, PIN, email, phone, address or
+    password ("Discount code or gift card", one box for both, is a code box).
+  - Codes the page prints itself ("+ $70 off w/ promo code BFF36" on Newegg's cart, 2026-11-16:
+    Glitch Deals knew none for Newegg, so the panel had nothing to try or copy) are read with the
+    texts (`PageTexts.Codes`, capitals and digits as stores print them, a plain word never) and
+    kept in Gergur, never sent by themselves. With the codes the person copied from the panel for
+    that store in the last 3 hours (`Shopping.CopiedCodes`, memory only, per profile; a store is
+    its host less www, secure, smile and the like, so a product page's copy shows at the cart),
+    they are listed first ("on this page", "you copied") and tried first (`MainForm.WithLocalCodes`,
+    the page's own three places at most of the five), never one that failed for the person in
+    Glitch Deals or that the store refused here in the last 3 hours (`CopiedCodes.RefusedAt`, so
+    without Glitch Deals a refused code is not offered again). A printed code is capitals with a
+    digit, or capitals of six or more, after words like "promo code" or "use code", never a plain
+    word (OPTIONAL, APPLY and the like are listed out). A page with no product that prints a code counts as a
+    checkout; Try codes then says so if it finds no box. Its own codes need no Glitch Deals.
+    Opening the panel on a page with no product reads its texts, codes and box again
+    (`LookForCheckoutAsync`): Newegg draws its cart's codes after the load, and the first read
+    had none ("No codes known for this store yet" on the person's cart, 2026-11-16; the same
+    script run in that tab afterwards found BFF36 and GAMING45 in 9 ms). A read again that finds
+    nothing keeps what the first found.
+  - At a checkout a click on a code puts it in and applies it (`MainForm.ApplyOneCodeAsync`, under
+    Try codes' rules, `WontStart` first) and says what the store made of it, and copies it as well,
+    so a refusal still leaves it to paste by hand; anywhere else a click copies it. It types over
+    only a code it typed itself (`PriceState.LastTyped` against the box's value), so clicking one
+    code after another works; the person's own in the box is left alone. While it lists codes the panel stays up for clicks in its own window below the
+    toolbar (`FlyoutPanel.StaysForPageClicks`, `InOwnPage`): the person clicked into the code box
+    to paste and the panel went with the code (asked for 2026-11-16).
+  - A big store's page is read to its end: the texts and the order total walk the text nodes (60000
+    at most) for their words, keeping the last 300 "total" candidates (Newegg's menus come first and
+    say "total" too), and a box with no name of its own is named by the few words just around it
+    (`around`, three levels, stopped by another box, used only when its own name says nothing
+    either way). Both walks stop after about 60 to 80 ms. The page scripts run under node against
+    stand-in pages (`CheckoutScripts.harness.js`, from `CheckoutCodesTests`): the box under "Enter
+    Promo Code" chosen, never one under a gift card, voucher or store credit, beside a gift card
+    box, named as one, an email box, words four levels up or a long paragraph; a newsletter box
+    read as a code box has no Apply, so nothing is typed; printed codes and non-codes; the total
+    past 400 menu lines. Breaking the gift card rule on purpose failed three of them.
+  - The panel lists less (fewer offers, coupons, codes and notes, then no chart) when all of it
+    would not fit the screen's height (`PriceFlyout.Step`); its buttons are always there. A
+    checkout whose code box shows late is looked at again as the panel opens.
+  - Codes the person applies: a script in every page (`Checkout.WatchScript`) posts
+    GERGUR_CODE:<code> when the person (only `isTrusted` presses) presses the code box's Apply or
+    Enter in it. The window keeps it only for the person's own tab of a shop, the price check
+    on, not during Try codes nor when it starts meanwhile (`MainForm.OnCodeApplied`): the total
+    is read then and 4 s later, and the code goes to Glitch Deals with worked true (lower), false
+    (newly refused) or unknown. Any page can post that text, as often as it likes: it is
+    cleaned, kept for that page's store only, one at a time per tab and each code at most once
+    in 30 s. What the page says of it (its total, its refusal) is the page's word.
+  - Live on 2026-11-16 (`scratchpad/codeslive`: a test instance on a hidden desktop, a made-up
+    shop over https with a product page and a checkout whose Place order, gift card box and
+    every Apply are logged, a stand-in Glitch Deals): the texts went with the lookup; the
+    checkout was looked up by its address alone; Try codes tried TAKE20, BADCODE and SAVE10,
+    put TAKE20 back and noted each; Place order and the gift card were never touched; a code
+    typed and applied by the person (window messages to the page) was noted as worked. Run again
+    after review with the store's answer 1.5 s late (an old "invalid" still up as the next code
+    goes in: SAVE10 was still noted as worked), a promo Apply that is a submit button inside the
+    order form (not pressed: "Could not find the code box's own Apply button"), and a box with
+    the person's code in it (left alone). Then a big cart like Newegg's (7000 menu elements first,
+    a box named only by "Enter Promo Code" over it, Glitch Deals knowing no codes): the printed
+    code was listed, Try codes and a click on the code each put it in, the total went down, it was
+    noted as worked, and a click in the page left the panel up; a click on a code the store refused
+    (NOPE99) and then on BFF36 typed BFF36 over it, and both were noted; the codes there are drawn
+    6 s after the load, after the first read, so they came from the read as the panel opened.
+    The panels were looked at. A tab opened through the agent API is the agent's and never read,
+    so the test opens the shop from the command line and clicks its links. Not run on a real
+    store's checkout.
+- Compare prices is the only thing that sends the product's name out (Glitch Deals passes it to
+  its search services) and only on the click: `compare: true`, asked again every 1.5 s while
+  pending, two minutes at most, the panel up or not.
+- Glitch Deals is found by the files it writes while it runs, `%LOCALAPPDATA%\GlitchDeals\port.txt`
+  and `token.txt` (`GlitchDeals.Find`), and asked from C#, never from a page (mixed content and
+  local network access would refuse it, and a page asking would give every site a way in):
+  `UseProxy = false`, 8 s per call, 1 MB of answer, the token as `X-GlitchDeals-Token`, no Origin,
+  and the body sent with its Content-Length (`JsonContent` streams it chunked, which the live run
+  showed a plain Python server reading as empty).
+- Open Savings page opens the service's own page with its token in the fragment, which the page
+  takes and removes from its address (glitchdeals `static/app.html`). `Tab.Url` never holds it:
+  its setter takes it out (`GlitchDeals.WithoutToken`: on a loopback address, a fragment value
+  named exactly `token`; a local app's own `#access_token` or `#id_token` is left alone), so the
+  saved session, reopen closed tab, /tabs, /page and the history, which all read `Tab.Url`, never
+  see it. A tab made from a saved snapshot keeps its committed address from `Url` too. A tab put to sleep and woken on that page comes back without the
+  token in its address; the page falls back to the copy it keeps in sessionStorage (not tried),
+  and Open Savings page again gives it a fresh one.
+- A test instance (`GERGUR_DATA_DIR` and `GERGUR_TEST_GLITCHDEALS_DIR`) looks for the files in a
+  stand-in's folder instead (`GlitchDeals.FolderFrom`).
+
+Verified live on 2026-11-15 (`scratchpad/pricelive`, 19 checks): a test instance on a hidden
+desktop, a made-up shop page over https on shop.localhost (`--ignore-certificate-errors` in that
+instance only) and a stand-in Glitch Deals. The product page was looked up by itself once loaded,
+with the token, to 127.0.0.1 by its port, no Origin, the name, price, currency, barcode and address
+from the JSON-LD and no comparison. The tag was on the toolbar with its dot, a click on it dropped
+the panel, Compare prices asked again while pending and stopped once done. A page with no product
+sent nothing, and nothing was ever sent from an agent's window. The toolbar and both panels were
+photographed and looked at. Not verified: the real Glitch Deals (its comparison has not run against
+the live services either), a real shop's page, and the person's own use. After the review on
+the same day (the token out of `Tab.Url`, the staleness checks, agent tabs, home addresses, the
+address without its fragment, cleaned answers, the price rule, then the second review's
+anchors, same-path parameters, exact token name, agent recheck, currencies and store links)
+only the unit tests ran, with a
+real Glitch Deals answer after a compare (a Corsair memory page, its store links shortened) read
+whole; the live harness was not run again.
+
 ### Agent watching
 
 When an agent reads or acts on a tab in one of the person's own windows (asked to look at
@@ -1333,11 +1759,27 @@ test instance works: the note shows, the page's clock runs, and no audio session
 Measured with a Windows peak meter on that instance's engine processes through the whole run, which
 would have ended the run on any peak: 0 sessions, peak 0.
 
-Pressing pause sometimes does nothing, and that is not this slider. In `scratchpad/hidelive` the
-press reaches the site's handler (the log says "the page did pause") and the video goes on playing:
-seen in 2 of 2 runs of this build and 1 of 2 of the commit before it, at a different step each time.
-Not reproduced in isolation: 24 of 24 in front on both builds, and 10 of 10 behind another tab and 10
-of 10 hidden on this one. Cause not known.
+Pressing pause sometimes did nothing, and that was not this slider: YouTube's handler, kept from a
+song gone by, ran and did nothing at all. Measured on 2026-11-14 in `scratchpad/hidelive` with every
+media `play()`, `pause()`, media event and `setActionHandler` on the page logged: after the playlist
+had moved on, the panel's pause ran the stored handler and no `pause()` followed, nor any event; a
+next did nothing the same way once. It only showed after song changes (24 of 24 in front, 10 of 10
+behind and hidden, when not). So `MediaControl.CommandScript` no longer takes a handler's word for it:
+a pause that left media playing pauses it, a play that left the page's one piece of media paused plays
+it, and a next on YouTube that has not moved the page on (address, the media's source, or its time
+going back) 3 s later presses the player's own Next, unless it is still on its way (loading, seeking,
+an ad) or nothing was loaded. A song change slower than 3 s with none of those showing would be
+skipped twice: the risk taken. Previous is left alone, since YouTube's may rightly restart the song.
+Under node (`MediaScriptTests`): a handler that does nothing is made up for, one that works (or moves
+the page on at once, or restarts the element, or is still loading or seeking) is never done twice, two
+media elements are not guessed between, nothing outside YouTube. Live, hidelive: three of six runs
+had no failure. Two failures, read from the page log, were the harness and not a pause that did
+nothing: its "moves on while hidden" step can pass on the note's title changing form ("... - YouTube"
+going), so its pause lands seconds before a song's end; the log then shows YouTube's own pause working
+and YouTube loading and playing the next song by itself 4 s later. Once a Next press never reached the
+page, with YouTube offering no next at that moment (`nexttrack` null). That step should wait for the
+video id to change, not the note. One is not explained: in a run without the page log, a pause with
+the tab behind another, 45 s into a song, left it playing (the fallback was in that build).
 
 #### A playlist skipping songs
 
@@ -1413,12 +1855,90 @@ with "Listen again" below. It listens to whatever plays in the person's windows,
 site (TikTok, YouTube, anything with `<audio>` or `<video>`): of the tabs making sound, the
 one that began last (`MainForm.PlayingTab`), never an agent's window. Nothing playing says
 so at once. It names the song under talking too ("a song in the background of a video").
-Identifying stays on the machine: no audio or question leaves it. The library it searches has
+Since 2026-11-15 the answer is Shazam's (below, "Shazam"); the library is its stand-in when
+Shazam cannot be asked. The library it searches has
 two sources, the songs the person plays on YouTube and YouTube Music (`Settings.LearnSongs`,
 below) and a catalog it fills by itself in the background (`Settings.BuildSongLibrary`, below), so
 it knows songs it has never heard here. A YouTube page that is itself a song answers at once from
 its own name, without listening (`SongPage.Judge`, `SongListener.Ask.Named`); YouTube Music's
 likewise. Anything else is listened to.
+
+Closing the panel, or a click elsewhere taking it down, neither stops nor restarts a listen: it goes
+on, and opening the panel again shows it still listening. While it listens, rings go out from the
+panel's microphone and the toolbar's microphone beats between lit and half lit, panel up or not
+(`SongPulse`, 25 frames a second on that small area; lit and still when Windows' "Show animations" is
+off). One that finishes with the panel down leaves a dot on the microphone and its tooltip says the
+answer is ready; the next open shows that answer rather than listening again, with Listen again below.
+Verified on 2026-11-14 in `scratchpad/songlive` (its pulse block, a tone page, tab muted): the rings and
+the button's beat changing between photographs while listening, the beat going on with the panel down,
+one listen across two closes and a reopen (one answer), the button still afterwards with its dot, the
+answer shown on the next open with no rings and no new listen 12 s on. Photographed and looked at.
+
+#### Shazam
+
+The person found the local library "not good" and asked for Shazam instead (2026-11-15). Each
+clip a question takes (the last 10 s of the tab, 11025 Hz mono, as before) is asked of Shazam
+through SongRec (github.com/marin-m/SongRec, GPLv3, an open source Shazam client) run as a
+program of its own, never built in (`Music/Shazam.cs`): written to a WAV file under
+`%TEMP%\gergur-songrec` and deleted after, `songrec.exe audio-file-to-recognized-song <wav>`
+(no window; 20 s at most for the whole call, its answer's reading included, then ended with
+its children and given 5 s to go so its clip can be deleted; clips older than an hour left by a
+crash are swept at the first question; its error output thrown away as it comes), and its JSON read: `track.title` and
+`track.subtitle` are the song, `"matches": []` with no track is Shazam knowing none, anything
+else no answer (`Shazam.Parse`, one printable line each). Not known: it listens on, the next
+clip 5 s later, 8 asks at most a question (`SongListener.MaxShazamAsks`, each one a fingerprint
+and the person's address to Apple), within the two minutes ("Shazam did not know it."). No
+answer (missing, failed, timed out): the library answers that clip and the rest of the question,
+without starting SongRec again. Whether SongRec is there is looked at most every 2 s.
+
+- A YouTube page that names its song is listened to as well while Shazam is ready
+  (`SongListener.Ask.Listens`): the person found some answers wrong (2026-11-15), and a page's
+  title is often not the song (a compilation, a cover, a lyrics channel, a sped-up edit), where
+  Shazam names the recording. The page's own name is the answer when Shazam does not know the
+  song, or cannot be asked, before any library guess (`Identification.FromPage`). With Shazam
+  not ready it answers from the page at once, as before. Which answers were wrong was not
+  established: the question's log line is written only with `GERGUR_DEBUG`.
+- The panel says where an answer came from ("By Shazam", "From the page's title", "Library
+  guess"), beside where it was heard (`SongAnswer.Source`, `SourceLine`), and offers Find on
+  YouTube beside Listen again for a song named: YouTube's search for its title and artist in a
+  new tab in the tab's profile, only on the click (`SongAnswer.YouTubeSearch`). A search, not a
+  video: SongRec's answer carries no YouTube address. Rendered off screen and looked at.
+- Earlier songs (asked for 2026-11-15: "keep a history of the songs so it's easy for me"): every
+  song named is kept in `songs\heard.json` in the data folder, newest first, 100 at most, the
+  same song again moved to the top (`Music/SongHistory.cs`), only on this computer. The panel
+  lists the last five under the answer, the one shown above left out, each with how long ago,
+  a click opening YouTube's search for it, and Clear (`SongAnswer.RecentRows`, `Ago`). So a
+  panel closed and opened again, which listens again, still shows what it found before. A file
+  that cannot be read is never written over, like the bookmarks. Rendered off screen and looked
+  at.
+- Live on 2026-11-15 (`scratchpad/songmid`, a test instance on a hidden desktop with the real
+  SongRec, a local page playing a 30 s song clip, tab muted): named by Shazam asked at the start,
+  started 14 s in, after 18 s of playing, and after a jump forward while playing. The person had
+  found answers right at a video's start and wrong later; that did not show on a plain page, so
+  where it does (which site, which kind of video) is not known.
+
+- What leaves the computer: SongRec makes Shazam's fingerprint from the clip and sends that,
+  never the audio, to Shazam's servers (Apple), directly, not through the vpn. Shazam's answer
+  includes a made-up location SongRec sends (45 N, 2 E). It is `Settings.ShazamSongs`, on,
+  Privacy, refused over the API (`DialogOnly`), and applies at once (`Shazam.Ready` reads it).
+- While Shazam is ready (on and SongRec there) the catalog does not fill
+  (`AppSession.FillingSongLibrary`), since it would download for hours for a stand-in; learning
+  songs played on YouTube goes on, being local and cheap, and the library index is built only
+  when a clip falls back to it.
+- SongRec lives unpacked at `<data folder>\songrec\songrec.exe` (with its own GTK and ffmpeg,
+  212 MB). It was put there by hand on 2026-11-15, at the person's word: release 0.8.1's
+  `SongRec-0.8.1-standalone.exe` from GitHub (sha256 b2d78060...7598, GitHub's own digest), a
+  7-Zip self-extracting archive, unpacked with 7-Zip. Run as it ships, that archive unpacks
+  itself to %TEMP% on every start and prints nothing to its caller. Nothing downloads or updates
+  it yet; without it everything is as before.
+- Verified 2026-11-15, the real `Shazam` class against the real SongRec and Shazam on a hidden
+  desktop: 10 s of a Deezer preview of Get Lucky at 11025 Hz mono named "Get Lucky" by "Daft
+  Punk, Pharrell Williams & Nile Rodgers" in 2.7 s; a 440 Hz tone "not known" in 2.8 s; no
+  SongRec window was ever visible; no WAV left behind. The listener with a stand-in service is
+  unit tested (named at once, not known then known, failing or not ready falling back to the
+  library), and the process handling against batch files standing in for SongRec: asked with the
+command and its clip, a failing one, a file that is no program, one too slow (ended at the limit),
+one whose child holds its output open after it exits, a flood of output, old clips swept. Not verified: a question in the person's Gergur, through the panel, on a real tab.
 
 #### The song catalog
 

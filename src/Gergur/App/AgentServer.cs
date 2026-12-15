@@ -302,6 +302,18 @@ public sealed class AgentServer
     /// the tab is leaving it. The tab checks again, on its own thread, when the script
     /// actually runs.
     /// </summary>
+    /// <summary>
+    /// The profile an agent named for /open: "" (empty or "Default") for the default one, the
+    /// id of the profile with that name (any case), or null when there is none.
+    /// </summary>
+    internal static string? ProfileIdFor(Data.ProfileStore profiles, string name)
+    {
+        string clean = Data.ProfileStore.CleanName(name);
+        if (clean.Length == 0 || clean.Equals("Default", StringComparison.OrdinalIgnoreCase))
+            return "";
+        return profiles.Items.FirstOrDefault(p => p.Name.Equals(clean, StringComparison.OrdinalIgnoreCase))?.Id;
+    }
+
     internal static InternalPages.OwnPageRefusedException? OwnPageRefusal(Tab tab)
         // The same rule the tab applies when the script runs, less the navigation record,
         // which only the UI thread may read.
@@ -490,7 +502,7 @@ public sealed class AgentServer
             // password is what is wanted.
             if (tab.FedCm is { } fedCm && fedCm.Current is { } shown
                 && FedCmWatch.Applies(shown, GoogleSignIn.CleanEmail(asked)
-                    ?? (GoogleSignIn.SiteOfPage(tab.CommittedSourceForOtherThreads) is { Length: > 0 } pageSite ? _session.GoogleAccounts.For(pageSite) : null), GoogleSignIn.Origin))
+                    ?? (GoogleSignIn.SiteOfPage(tab.CommittedSourceForOtherThreads) is { Length: > 0 } pageSite ? RememberedGoogleAccount(tab, pageSite) : null), GoogleSignIn.Origin))
                 return await FedCmLoginAsync(tab, fedCm, shown, asked);
             if (GoogleSignIn.IsGooglePage(tab.CommittedSourceForOtherThreads))
                 return await GoogleLoginAsync(tab, asked);
@@ -876,7 +888,7 @@ public sealed class AgentServer
             if (asked is not null && (email = GoogleSignIn.CleanEmail(asked)) is null)
                 return (400, "application/json", Json(new { error = GoogleAccountNotAnAddress }));
             bool remembered = false;
-            if (email is null && site.Length > 0 && _session.GoogleAccounts.For(site) is { } kept)
+            if (email is null && site.Length > 0 && RememberedGoogleAccount(tab, site) is { } kept)
                 (email, remembered) = (kept, true);
             string? siteOut = site.Length > 0 ? site : null;
             if (email is null)
@@ -932,7 +944,7 @@ public sealed class AgentServer
             bool still = !tab.Closed && GoogleSignIn.IsGooglePage(now);
             // An account the agent was told and signed in with, past Google: remembered for the
             // site, marked as named to this agent. Not while Google is still asking.
-            bool learned = asked is not null && !still && siteOut is not null && await RememberNamedAsync(siteOut, email);
+            bool learned = asked is not null && !still && siteOut is not null && tab.Profile.Length == 0 && await RememberNamedAsync(siteOut, email);
             return (200, "application/json", Quiet(new
             {
                 ok = true,
@@ -991,7 +1003,7 @@ public sealed class AgentServer
                 }));
             }
             bool remembered = false;
-            if (email is null && siteOut is not null && _session.GoogleAccounts.For(siteOut) is { } kept)
+            if (email is null && siteOut is not null && RememberedGoogleAccount(tab, siteOut) is { } kept)
                 (email, remembered) = (kept, true);
             if (email is null)
                 return (200, "application/json", Quiet(new { ok = false, google = true, fedCm = true, site = siteOut, error = siteOut is null ? GoogleSiteUnknown : NoGoogleAccountRemembered }));
@@ -1046,7 +1058,7 @@ public sealed class AgentServer
                 await Task.Delay(250);
             var after = watch.Current;
             bool still = !tab.Closed && after is not null;
-            bool learned = asked is not null && !still && siteOut is not null && await RememberNamedAsync(siteOut, email);
+            bool learned = asked is not null && !still && siteOut is not null && tab.Profile.Length == 0 && await RememberNamedAsync(siteOut, email);
             return (200, "application/json", Quiet(new
             {
                 ok = true,
@@ -1067,6 +1079,12 @@ public sealed class AgentServer
                 dialogs = DialogsOut(tab.DialogsSince(dialogMark)),
             }));
         }
+
+        // The Google account remembered for a site, for a tab in the default profile only: the
+        // accounts are learned there, and a tab in another profile is signed in to Google as
+        // whoever that profile is (see "Profiles" in CLAUDE.md). Named accounts still work there.
+        string? RememberedGoogleAccount(Tab tab, string site)
+            => tab.Profile.Length == 0 ? _session.GoogleAccounts.For(site) : null;
 
         // Keeps an account the agent named and signed in with for the site, marked as named to
         // it, says so in the person's log, and redraws any settings page. False when nothing
@@ -1226,6 +1244,9 @@ public sealed class AgentServer
                         // What the status bar's "N issues" is counting. Not for the browser's
                         // own pages, which /console refuses: one rule for both.
                         errors = e.Tab.ShownPage is null ? e.Tab.RecentErrors.ToArray() : [],
+                        // The browser profile it is in, by the name the person gave it; null for
+                        // the default one. Its sign-ins are that profile's.
+                        profile = e.Tab.Profile.Length == 0 ? null : _session.Profiles.Find(e.Tab.Profile)?.Name ?? e.Tab.Profile,
                     }).ToArray());
                 });
                 return (200, "application/json", Json(list));
@@ -1413,6 +1434,20 @@ public sealed class AgentServer
                 // opposite, and taking the screen away mid-sentence is how that goes wrong.
                 bool background = BoolFrom("background") ?? false;
                 bool mutedTab = BoolFrom("muted") ?? false;
+                // A browser profile, by the name the person gave it: the tab is signed in as that
+                // profile is. Left out, the default profile, where every agent tab used to be.
+                string profileId = "";
+                if (body is not null && body.RootElement.ValueKind == JsonValueKind.Object && body.RootElement.TryGetProperty("profile", out var profileAsked) && profileAsked.ValueKind != JsonValueKind.Null)
+                {
+                    string? profileName = profileAsked.ValueKind == JsonValueKind.String ? profileAsked.GetString() : null;
+                    if (profileName is null)
+                        return (400, "application/json", Json(new { error = "profile is the name of one of the person's profiles" }));
+                    // Not found: said, without listing the person's profiles, which are theirs
+                    // to name (gergur_list_tabs shows those with tabs open).
+                    if (ProfileIdFor(_session.Profiles, profileName) is not { } id)
+                        return (404, "application/json", Json(new { error = "there is no profile with that name" }));
+                    profileId = id;
+                }
 
                 // Which window. Without this, a tab always landed in the focused one, so
                 // the window /window opens to keep out of the user's way could never be
@@ -1438,7 +1473,7 @@ public sealed class AgentServer
                 // another blank tab, with a clean record.
                 var tab = await OnUiAsync(() => manager.OpenOrDiscardAsync(
                     UrlHeuristics.ToNavigableUrl(url, _session.Settings.SearchUrlTemplate),
-                    activate: !background, muted: mutedTab));
+                    activate: !background, muted: mutedTab, profile: profileId));
                 if (tab is null)
                     return PageCouldNotStart(null, DateTime.UtcNow);
                 // Badged as an agent's on the tab strip, even in the person's own window.
@@ -2596,6 +2631,7 @@ public sealed class AgentServer
                     type = "integer",
                     description = "Which window to open it in, as returned by gergur_open_window. Omit for the focused window.",
                 },
+                profile = Text("The person's browser profile to open it in, by name (gergur_list_tabs shows each tab's). A profile has its own sign-ins, so the same site can be another account there. Omit for the default profile."),
             },
             ["url"]),
         Tool("gergur_navigate", "Point an existing tab at a url. Set wait to come back only once the page has loaded.",

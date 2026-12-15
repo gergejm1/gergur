@@ -66,7 +66,13 @@ public sealed class Tab : ITabHandle, IDisposable, Music.IHearingTab
     /// </summary>
     public bool HasRendered { get; private set; }
     public DateTime LastActiveUtc { get; private set; } = DateTime.UtcNow;
-    public string Url { get; private set; } = "about:blank";
+    /// <summary>
+    /// The address, never with Glitch Deals' token: its full search page is opened with the
+    /// token in the fragment, and everything that keeps or reports an address (the saved
+    /// session, reopen closed tab, /tabs, the history) reads it from here.
+    /// </summary>
+    public string Url { get => _url; private set => _url = Shopping.GlitchDeals.WithoutToken(value); }
+    private string _url = "about:blank";
     public string Title { get; private set; } = "New tab";
     public Image? Favicon { get; private set; }
 
@@ -116,16 +122,17 @@ public sealed class Tab : ITabHandle, IDisposable, Music.IHearingTab
     /// <summary>Accelerator keys pressed while the page has focus, forwarded for the shortcut router.</summary>
     public event KeyEventHandler? WebViewKeyDown;
 
-    internal Tab(TabManager owner)
+    internal Tab(TabManager owner, string profile = "")
     {
         _owner = owner;
+        Profile = profile;
     }
 
     internal Tab(TabManager owner, TabSnapshot snapshot)
-        : this(owner)
+        : this(owner, snapshot.Profile)
     {
         Url = snapshot.Url;
-        _committedSource = snapshot.Url;
+        _committedSource = Url;   // the address without a Glitch Deals token, as Url holds it
         Title = snapshot.Title;
     }
 
@@ -135,6 +142,17 @@ public sealed class Tab : ITabHandle, IDisposable, Music.IHearingTab
     /// Use <see cref="HasView"/> there.
     /// </summary>
     internal CoreWebView2? Core => _webView?.CoreWebView2;
+
+    /// <summary>
+    /// The browser profile this tab is in (<see cref="Data.ProfileStore"/>): its cookies,
+    /// sign-ins and saved passwords are that profile's. The empty string is the default
+    /// profile. Fixed for the tab's life: a view cannot change profile, so moving a page to
+    /// another profile is a new tab there. Safe from any thread.
+    /// </summary>
+    public string Profile { get; }
+
+    /// <summary>The engine's name for this tab's profile, read when its view was built. Null before that.</summary>
+    private string? _engineProfileName;
 
     /// <summary>
     /// Whether this tab has a page view, answered without touching WebView2, so it is safe
@@ -548,7 +566,7 @@ public sealed class Tab : ITabHandle, IDisposable, Music.IHearingTab
     private async Task CreateWebViewAsync(bool navigateToStoredUrl)
     {
         DebugLog.Write($"CreateWebView url={Url} navigate={navigateToStoredUrl}");
-        var webView = await _owner.Env.CreateWebViewAsync(_owner.Host, visible: false, agentWindow: _owner.IsAgentWindow());
+        var webView = await _owner.Env.CreateWebViewAsync(_owner.Host, visible: false, agentWindow: _owner.IsAgentWindow(), profile: Profile);
 
         // Closed while the engine was starting, which on a cold start is seconds. Without
         // this the view arrives after nobody is left to own it and stays parented and
@@ -589,6 +607,7 @@ public sealed class Tab : ITabHandle, IDisposable, Music.IHearingTab
         core.WebMessageReceived += OnWebMessageReceived;
         core.WindowCloseRequested += OnWindowCloseRequested;
         core.DownloadStarting += OnDownloadStarting;
+        core.IsDefaultDownloadDialogOpenChanged += OnDefaultDownloadDialogOpenChanged;
         core.ContainsFullScreenElementChanged += OnContainsFullScreenElementChanged;
         core.IsDocumentPlayingAudioChanged += OnPlayingAudioChanged;
         core.ScriptDialogOpening += OnScriptDialogOpening;
@@ -603,7 +622,8 @@ public sealed class Tab : ITabHandle, IDisposable, Music.IHearingTab
         webView.KeyDown += OnWebViewKeyDown;
 
         _owner.Blocker.Attach(core);
-        if (CleanupScriptFor(_owner.Env.Settings) is { } script)
+        _engineProfileName = core.Profile.ProfileName;
+        if (CleanupScriptFor(_owner.Env.Settings, _engineProfileName) is { } script)
         {
             // Recorded before the await, so a settings change arriving during it sees this
             // registration and can take it away again.
@@ -618,6 +638,8 @@ public sealed class Tab : ITabHandle, IDisposable, Music.IHearingTab
         await core.AddScriptToExecuteOnDocumentCreatedAsync(MediaControl.HookScript);
         // A playlist song YouTube would start at its very end, which skips it.
         await core.AddScriptToExecuteOnDocumentCreatedAsync(MediaControl.SongStartScript);
+        // A code the person applies at a checkout, for the price check's list of their codes.
+        await core.AddScriptToExecuteOnDocumentCreatedAsync(Shopping.Checkout.WatchScript);
         // Which Google account the person picks on a sign-in; see GoogleSignIn.
         await core.AddScriptToExecuteOnDocumentCreatedAsync(GoogleSignIn.ChoiceScript);
         // Google's own sign-in chooser, the one the browser draws, watched in an agent's window
@@ -794,10 +816,10 @@ public sealed class Tab : ITabHandle, IDisposable, Music.IHearingTab
         }
     }
 
-    /// <summary>The cleanup script these settings want registered, or none.</summary>
-    private static string? CleanupScriptFor(Settings settings)
+    /// <summary>The cleanup script these settings want registered in a view of this profile, or none. Whether uBO Lite runs is per profile.</summary>
+    private static string? CleanupScriptFor(Settings settings, string engineProfileName)
         => settings.PageAdCleanup
-            ? Blocking.PageCleanup.ScriptFor(Blocking.RelaxedSites.Parse(settings.RelaxedSites), Blocking.UBlockLite.LoadedId is not null)
+            ? Blocking.PageCleanup.ScriptFor(Blocking.RelaxedSites.Parse(settings.RelaxedSites), Blocking.UBlockLite.IsLoadedIn(engineProfileName))
             : null;
 
     // Settings that changed while this tab was suspended, applied when it wakes. Nothing is
@@ -829,7 +851,7 @@ public sealed class Tab : ITabHandle, IDisposable, Music.IHearingTab
                 return;
             BrowserEnvironment.ApplyViewSettings(core, settings, _owner.IsAgentWindow());
             bool registered = _pageCleanupScript is { } current && current.Core == core;
-            string? wanted = CleanupScriptFor(settings);
+            string? wanted = CleanupScriptFor(settings, _engineProfileName ?? core.Profile.ProfileName);
             // Turned off, or a different script wanted (the relaxed sites changed, or the
             // file did): the one there goes first, so a page never runs two.
             if (registered && wanted != _pageCleanupScript!.Value.Text)
@@ -1071,7 +1093,14 @@ public sealed class Tab : ITabHandle, IDisposable, Music.IHearingTab
     public event EventHandler? CloseRequested;
 
     /// <summary>A download started on this tab; the window hands it to the shared list.</summary>
-    public event EventHandler<CoreWebView2DownloadOperation>? DownloadStarted;
+    public event DownloadListener? DownloadStarted;
+
+    /// <summary>
+    /// A window taking a download of this tab's: true once it lists it, false when it cannot
+    /// (a window still starting), which leaves the download to the engine's own flyout rather
+    /// than downloading with nothing saying so.
+    /// </summary>
+    public delegate bool DownloadListener(Tab tab, CoreWebView2DownloadOperation operation);
 
     /// <summary>Raised when a find pass reports new counts, so the find bar can redraw.</summary>
     public event EventHandler? FindStatusChanged;
@@ -1441,26 +1470,158 @@ public sealed class Tab : ITabHandle, IDisposable, Music.IHearingTab
         });
     }
 
+    // When this tab last took a download over from the engine, and last left one to it: the
+    // engine's own flyout is closed only for a download of ours (ClosesEngineFlyout).
+    private DateTime _lastDownloadTakenUtc = DateTime.MinValue;
+    private DateTime _lastDownloadLeftUtc = DateTime.MinValue;
+
+    /// <summary>
+    /// How long a download is held for a window to start listening: a tab moving between
+    /// windows has no listener from the old window letting go until the new one takes it,
+    /// which a slow wake of the tab beside it stretches to seconds.
+    /// </summary>
+    internal static readonly TimeSpan ListenerWait = TimeSpan.FromSeconds(10);
+
     /// <summary>
     /// Keeps the engine's own save location and behaviour, but hides its download
     /// flyout: our downloads window replaces it, and two competing lists is worse
-    /// than either alone.
+    /// than either alone. With nobody listening yet (a tab between windows), the download
+    /// is held, by the engine's deferral, until a window takes the tab, for
+    /// <see cref="ListenerWait"/> at most; then it is left to the engine's flyout rather
+    /// than downloading with nothing saying so.
     /// </summary>
-    private void OnDownloadStarting(object? sender, CoreWebView2DownloadStartingEventArgs e)
+    private async void OnDownloadStarting(object? sender, CoreWebView2DownloadStartingEventArgs e)
+    {
+        CoreWebView2Deferral? deferral = null;
+        try
+        {
+            var listener = DownloadStarted;
+            if (listener is null)
+            {
+                var core = Core;
+                bool gone() => _disposed || !ReferenceEquals(Core, core);
+                deferral = e.GetDeferral();
+                listener = await WaitForListenerAsync(() => DownloadStarted, gone, ListenerWait, () => Task.Delay(100), () => DateTime.UtcNow);
+                if (gone())
+                {
+                    // Discarded or closed while it waited: the engine has it, with the view.
+                    DebugLog.WriteAlways($"download left to the engine ({Id}): the view went while it waited");
+                    return;
+                }
+                if (listener is null)
+                {
+                    // Always written, without the address: the person saw the engine's flyout
+                    // "sometimes" instead of ours, and this is one way it happens.
+                    _lastDownloadLeftUtc = DateTime.UtcNow;
+                    DebugLog.WriteAlways($"download left to the engine ({Id}): nothing was listening");
+                    return;
+                }
+                DebugLog.WriteAlways($"a download waited for a window to listen ({Id})");
+            }
+            e.Handled = true;
+            if (!listener(this, e.DownloadOperation))
+            {
+                e.Handled = false;
+                _lastDownloadLeftUtc = DateTime.UtcNow;
+                DebugLog.WriteAlways($"download left to the engine ({Id}): the window could not list it");
+                return;
+            }
+            // Only once it is ours: a listener that refused or threw leaves it to the engine.
+            _lastDownloadTakenUtc = DateTime.UtcNow;
+        }
+        catch (Exception ex)
+        {
+            try { e.Handled = false; } catch { } // the engine's flyout rather than losing the file
+            _lastDownloadLeftUtc = DateTime.UtcNow;
+            DebugLog.WriteAlways($"download left to the engine ({Id}): {ex.GetType().Name}");
+        }
+        finally
+        {
+            // An async void: nothing may escape it, and a view gone while the download waited
+            // can refuse this too.
+            try
+            {
+                deferral?.Complete();
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteAlways($"a held download could not be let go ({Id}): {ex.GetType().Name}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Waits for a listener to appear: asked at once, then after each <paramref name="delay"/>
+    /// until it is there, <paramref name="stop"/> says to give up, or <paramref name="wait"/>
+    /// has passed. Null when none came.
+    /// </summary>
+    internal static async Task<T?> WaitForListenerAsync<T>(Func<T?> get, Func<bool> stop, TimeSpan wait, Func<Task> delay, Func<DateTime> now)
+        where T : class
+    {
+        var until = now() + wait;
+        T? found;
+        while ((found = get()) is null && !stop() && now() < until)
+            await delay();
+        return stop() ? null : found;
+    }
+
+    /// <summary>How long after taking a download over the engine's own flyout is taken to be about it.</summary>
+    internal static readonly TimeSpan EngineFlyoutWindow = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// Whether the engine's own download flyout, just opened, is closed: when this tab took a
+    /// download over a moment ago and has left none to the engine since, ours is showing it
+    /// and the flyout is a second list of the same file. Any other time it is left open: it
+    /// may be the only thing saying a file is downloading.
+    /// </summary>
+    internal static bool ClosesEngineFlyout(bool open, DateTime lastTakenUtc, DateTime lastLeftUtc, DateTime nowUtc)
+        => open
+           && nowUtc - lastTakenUtc >= TimeSpan.Zero && nowUtc - lastTakenUtc < EngineFlyoutWindow
+           && lastLeftUtc < lastTakenUtc;
+
+    /// <summary>
+    /// What is done when the engine says its flyout opened, after its event has returned:
+    /// asked again whether it is open (it may have shut by then), closed if it is about a
+    /// download of ours, and either way written down. Answers what it did.
+    /// </summary>
+    internal static string CloseEngineFlyoutIfOurs(Func<bool> isOpen, DateTime lastTakenUtc, DateTime lastLeftUtc, DateTime nowUtc, Action close)
+    {
+        if (!isOpen())
+            return "shut again by itself";
+        if (!ClosesEngineFlyout(true, lastTakenUtc, lastLeftUtc, nowUtc))
+            return "no download of ours, left open";
+        close();
+        return isOpen() ? "a download of ours, but it stayed open" : "a download of ours, closed";
+    }
+
+    private void OnDefaultDownloadDialogOpenChanged(object? sender, object e)
     {
         try
         {
-            // Handled only when something is listening to track it; otherwise the engine's
-            // own flyout shows it, rather than the file downloading with nothing saying so.
-            if (DownloadStarted is null)
+            if (Core is not { IsDefaultDownloadDialogOpen: true })
                 return;
-            e.Handled = true;
-            DownloadStarted.Invoke(this, e.DownloadOperation);
         }
-        catch
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException or ObjectDisposedException)
         {
-            e.Handled = false; // fall back to the engine's flyout rather than losing the file
+            return;
         }
+        // Not from inside the engine's own event: re-entering it there is what it throws on.
+        AfterCallback(() =>
+        {
+            try
+            {
+                if (_disposed || Core is not { } core)
+                    return;
+                var now = DateTime.UtcNow;
+                long since = _lastDownloadTakenUtc == DateTime.MinValue ? -1 : (long)(now - _lastDownloadTakenUtc).TotalSeconds;
+                string did = CloseEngineFlyoutIfOurs(() => core.IsDefaultDownloadDialogOpen, _lastDownloadTakenUtc, _lastDownloadLeftUtc, now, core.CloseDefaultDownloadDialog);
+                DebugLog.WriteAlways($"the engine's download flyout opened ({Id}); {did} (last download of ours {(since < 0 ? "never" : since + " s ago")})");
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteAlways($"the engine's download flyout could not be closed ({Id}): {ex.GetType().Name}");
+            }
+        });
     }
 
     private void OnContainsFullScreenElementChanged(object? sender, object e)
@@ -2866,11 +3027,100 @@ public sealed class Tab : ITabHandle, IDisposable, Music.IHearingTab
         {
             NoteNavigationStarted(e.NavigationId);
             StampLoadWaiters(e.NavigationId, e.Uri);
+            // The typed site's own navigation is the first to start for its address; any
+            // other navigation starting means the person has gone elsewhere.
+            (_wwwRetry, _wwwRetryNavigation) = ClaimWwwRetry(_wwwRetry, _wwwRetryNavigation, _wwwRetryArmedAt, Environment.TickCount64, e.Uri, e.NavigationId);
         }
     }
 
+    // A site typed into the address bar as a bare name, and the www. address to try when that
+    // name does not exist (see ArmWwwRetry).
+    private (string Url, string Alternative)? _wwwRetry;
+    private ulong _wwwRetryNavigation;
+    private long _wwwRetryArmedAt;
+
+    /// <summary>How long an arming waits for its navigation to start: one that never starts (a tab that could not) is forgotten.</summary>
+    internal const long WwwRetryArmedFor = 10_000;
+
+    /// <summary>
+    /// For an address the person typed as a bare name ("mixamo.com"): if that name turns out not
+    /// to exist, go to www. of it instead, once. Other browsers do the same, and without it the
+    /// person had to search for the site and click the result. Called just before navigating.
+    /// </summary>
+    internal void ArmWwwRetry(string url)
+    {
+        _wwwRetry = UrlHeuristics.WwwAlternative(url) is { } alternative ? (url, alternative) : null;
+        _wwwRetryNavigation = 0;
+        _wwwRetryArmedAt = Environment.TickCount64;
+    }
+
+    /// <summary>
+    /// A navigation starting while a retry is armed: the first one to the typed address, within
+    /// <see cref="WwwRetryArmedFor"/> of arming, claims it; any other start, or one too late,
+    /// disarms it (the person or a page went elsewhere). A claimed retry stays with its navigation.
+    /// </summary>
+    internal static ((string Url, string Alternative)? Armed, ulong Navigation) ClaimWwwRetry(
+        (string Url, string Alternative)? armed, ulong claimed, long armedAt, long now, string startUri, ulong startNavigation)
+    {
+        if (armed is not { } retry)
+            return (null, 0);
+        if (claimed != 0)
+            return startNavigation == claimed ? (armed, claimed) : (null, 0);
+        return now - armedAt <= WwwRetryArmedFor && SameAddress(startUri, retry.Url) ? (armed, startNavigation) : (null, 0);
+    }
+
+    internal static bool SameAddress(string a, string b)
+        => Uri.TryCreate(a, UriKind.Absolute, out var x) && Uri.TryCreate(b, UriKind.Absolute, out var y)
+           && x.Scheme == y.Scheme && string.Equals(x.IdnHost, y.IdnHost, StringComparison.OrdinalIgnoreCase)
+           && x.Port == y.Port && x.PathAndQuery == y.PathAndQuery;   // a name with accents as the engine spells it
+
+    /// <summary>
+    /// Where to go instead when a navigation ends: the www. address, only for the typed site's
+    /// own navigation and only when its name was not found. Null otherwise.
+    /// </summary>
+    internal static string? WwwRetryFor((string Url, string Alternative)? armed, ulong armedNavigation, ulong navigation, bool success, CoreWebView2WebErrorStatus status)
+        => armed is { } retry && armedNavigation != 0 && navigation == armedNavigation && !success
+           && status == CoreWebView2WebErrorStatus.HostNameNotResolved
+            ? retry.Alternative
+            : null;
+
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
+        bool retrying = false;
+        if (WwwRetryFor(_wwwRetry, _wwwRetryNavigation, e.NavigationId, e.IsSuccess, e.WebErrorStatus) is { } www
+            && _webView is { IsDisposed: false } view)
+        {
+            retrying = true;
+            ulong failed = e.NavigationId;
+            var core = Core;
+            DebugLog.Write("Typed address not found; trying its www. address");
+            // Navigating from inside NavigationCompleted invites re-entrancy: hop to the loop.
+            // Only if nothing else has started since (the person pressing Enter on another
+            // address, a page or an agent navigating) and the tab still has the same view.
+            view.BeginInvoke(async () =>
+            {
+                if (_disposed || !ReferenceEquals(Core, core) || _lastNavigationStarted?.Id != failed)
+                    return;
+                // Not going after all: the error the first load held back is said after all.
+                try
+                {
+                    if (!await NavigateAsync(www))
+                    {
+                        DebugLog.Write("www. retry did not go");
+                        AddError($"Page failed to load: {CoreWebView2WebErrorStatus.HostNameNotResolved}");
+                        RaiseUpdated();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    DebugLog.Write("www. retry failed: " + ex.GetType().Name);
+                    AddError($"Page failed to load: {CoreWebView2WebErrorStatus.HostNameNotResolved}");
+                    RaiseUpdated();
+                }
+            });
+        }
+        if (_wwwRetry is not null && e.NavigationId == _wwwRetryNavigation)
+            (_wwwRetry, _wwwRetryNavigation) = (null, 0);   // that navigation is over, retried or not: once only
         if (e.IsSuccess)
         {
             PageLoaded?.Invoke(this, EventArgs.Empty);
@@ -2879,7 +3129,7 @@ public sealed class Tab : ITabHandle, IDisposable, Music.IHearingTab
         {
             ShowSignInComplete();
         }
-        else if (e.WebErrorStatus is not (CoreWebView2WebErrorStatus.OperationCanceled
+        else if (!retrying && e.WebErrorStatus is not (CoreWebView2WebErrorStatus.OperationCanceled
                  or CoreWebView2WebErrorStatus.ValidAuthenticationCredentialsRequired))
         {
             AddError($"Page failed to load: {e.WebErrorStatus}");
@@ -3084,6 +3334,13 @@ public sealed class Tab : ITabHandle, IDisposable, Music.IHearingTab
     /// </summary>
     internal event EventHandler<(string Url, string Email)>? GoogleAccountChosen;
 
+    /// <summary>
+    /// A code was applied at a checkout on this tab's page (<see cref="Shopping.Checkout.WatchScript"/>),
+    /// cleaned: the page's address and the code. Any page can post this, so it is the window's
+    /// to decide whether to keep it (the person's own tab, the price check on).
+    /// </summary>
+    internal event EventHandler<(string Url, string Code)>? CodeApplied;
+
     private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
         try
@@ -3110,6 +3367,8 @@ public sealed class Tab : ITabHandle, IDisposable, Music.IHearingTab
             // Only from Google's own sign-in page: any page can post this text.
             else if (GoogleSignIn.ChoiceFrom(message, e.Source) is { } email)
                 GoogleAccountChosen?.Invoke(this, (e.Source, email));
+            else if (Shopping.Checkout.CodeFrom(message) is { } code)
+                CodeApplied?.Invoke(this, (e.Source, code));
         }
         catch
         {
@@ -3159,11 +3418,17 @@ public sealed class Tab : ITabHandle, IDisposable, Music.IHearingTab
             if (tab?.Core is not null)
                 e.NewWindow = tab.Core; // the opener drives navigation; preserves window.open semantics
             else
+            {
                 e.Handled = false;
+                // The engine opens a window of its own, which nothing of ours watches: a
+                // download in it shows the engine's flyout. Written so that can be told apart.
+                DebugLog.WriteAlways($"a new window was left to the engine ({Id}): no view for it");
+            }
         }
-        catch
+        catch (Exception ex)
         {
             e.Handled = false;
+            DebugLog.WriteAlways($"a new window was left to the engine ({Id}): {ex.GetType().Name}");
         }
         finally
         {

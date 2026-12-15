@@ -45,7 +45,7 @@ public sealed class SavedLoginsTests
         Assert.Contains("IsPasswordAutosaveEnabled = SavesPasswords(settings, agentWindow);", env);
         Assert.DoesNotContain("IsPasswordAutosaveEnabled = settings.SavePasswords", env);
         Assert.Contains("ApplyViewSettings(webView.CoreWebView2, Settings, agentWindow);", env);
-        Assert.Contains("CreateWebViewAsync(_owner.Host, visible: false, agentWindow: _owner.IsAgentWindow())", tab);
+        Assert.Contains("CreateWebViewAsync(_owner.Host, visible: false, agentWindow: _owner.IsAgentWindow(), profile: Profile)", tab);
         Assert.Contains("ApplyViewSettings(core, settings, _owner.IsAgentWindow());", tab);
         // Moved between windows, or the window claimed: saving follows, like the dialogs.
         Assert.Matches(@"void RefreshDialogMode\(\)[\s\S]{0,500}IsPasswordAutosaveEnabled = BrowserEnvironment\.SavesPasswords\(_owner\.Env\.Settings, agentWindow\);", tab);

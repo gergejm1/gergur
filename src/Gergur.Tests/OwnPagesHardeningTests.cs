@@ -308,7 +308,9 @@ public sealed class OwnPagesHardeningTests : IDisposable
         var list = Ask(Page.Bookmarks, new { id = 2, op = "bookmarks.list", args = new { } },
             new InternalPages.Services(new HistoryStore(Path.Combine(_dir, "h.jsonl")), store, new DownloadManager(), (_, _) => { }));
         Assert.False(list.GetProperty("ok").GetBoolean());
-        Assert.Contains(BookmarkStore.WhatToDo, list.GetProperty("error").GetString());
+        // What to do, naming this file, since each profile has its own.
+        Assert.Contains(BookmarkStore.WhatToDo.Replace("rename it", $"rename {store.FileName}"), list.GetProperty("error").GetString());
+        Assert.StartsWith($"{store.FileName} could not be read", list.GetProperty("error").GetString());
 
         // The same file, readable at the next start, loads and takes changes as it always did.
         var next = new BookmarkStore(path);
@@ -483,7 +485,7 @@ public sealed class OwnPagesWiringTests
     public void ADownloadOnlyTabIsSetAsideAndLaterOnesExtendIt()
     {
         string form = Code("src", "Gergur", "UI", "MainForm.cs");
-        string wiring = Body(form, "tab.DownloadStarted += (_, operation) =>");
+        string wiring = Body(form, "tab.DownloadStarted += (source, operation) =>");
         Assert.Contains("SetAsideAsync(tab, finished.Task)", wiring);
         Assert.Contains("manager.IsSetAside(tab)", wiring);
     }
@@ -566,10 +568,10 @@ public sealed class OwnPagesWiringTests
         Assert.Contains("SayBookmarkNotSaved(ex, ", Body(form, "public void ToggleBookmark("));
         Assert.Contains("SayBookmarkNotSaved(ex, ", Body(form, "_bookmarksBar.RemoveRequested += (_, url) =>"));
         string say = Body(form, "private void SayBookmarkNotSaved(");
-        Assert.Contains("ex is not BookmarkStore.UnreadableException", say);
+        Assert.Contains("ex is not BookmarkStore.UnreadableException unreadable", say);
         Assert.Contains("MessageBox.Show(this, ex.Message", say);
-        // Once a run: the flag is checked, then set, before the box.
-        Assert.Matches(@"if \(_toldBookmarksUnreadable\)\s*return;\s*_toldBookmarksUnreadable = true;\s*MessageBox\.Show", say);
+        // Once a run for each file: noted, and only a file not told of yet gets the box.
+        Assert.Matches(@"if \(!_toldBookmarksUnreadable\.Add\(unreadable\.FileName\)\)\s*return;\s*MessageBox\.Show", say);
     }
 
     [Fact]

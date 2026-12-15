@@ -433,6 +433,24 @@ public sealed class FlyoutTests
     }
 
     [Fact]
+    public void APanelToldToCloseIsOnlyTakenDownAndOpensAgain()
+    {
+        OnSta(() =>
+        {
+            using var panel = new HistoryFlyout(() => null, _ => { }, () => { });
+            _ = panel.Handle;   // a real window, never shown
+            panel.Close();      // WM_CLOSE, as Alt+F4 or another program sends it
+            Assert.False(panel.IsDisposed);
+            Assert.False(panel.Visible);
+        });
+        Assert.True(FlyoutPanel.OnlyTakenDown(CloseReason.UserClosing));
+        // Its window closing, or the app ending, still closes it: cancelling those would keep the window open.
+        Assert.False(FlyoutPanel.OnlyTakenDown(CloseReason.FormOwnerClosing));
+        Assert.False(FlyoutPanel.OnlyTakenDown(CloseReason.ApplicationExitCall));
+        Assert.False(FlyoutPanel.OnlyTakenDown(CloseReason.WindowsShutDown));
+    }
+
+    [Fact]
     public void AHistoryPanelThatCannotReadSaysSoAndStillLeadsToThePage()
     {
         OnSta(() =>
@@ -820,12 +838,63 @@ public sealed class FlyoutTests
         string server = Code("Gergur", "App", "AgentServer.cs");
         Assert.Matches(@"bool muted = BoolFrom\(""muted""\) \?\? false;", server);
         Assert.Matches(@"activate: true, muted\)\)", server);
-        Assert.Matches(@"activate: !background, muted: mutedTab\)\)", server);
+        Assert.Matches(@"activate: !background, muted: mutedTab, profile: profileId\)\)", server);
 
         // Muted before the view exists, and every view the tab builds starts muted.
         string manager = Code("Gergur", "Tabs", "TabManager.cs");
         Assert.Matches(@"if \(muted\)\s*tab\.IsMuted = true;\s*bool kept", manager.Replace("\r", ""));
         string tab = Code("Gergur", "Tabs", "Tab.cs");
         Assert.Matches(@"var core = webView\.CoreWebView2;\s*_silencedByWindow = _owner\.IsHiddenWindow\(\);\s*if \(EngineIsToldMuted\)\s*core\.IsMuted = true;", tab);
+    }
+
+    [Fact]
+    public void AClickOnAnotherMonitorLeavesAPanelUp()
+    {
+        // This machine's three monitors, one to the left of the main one.
+        Rectangle[] screens = [new(-1920, 0, 1920, 1080), new(0, 0, 1920, 1080), new(1920, 0, 1920, 1080)];
+        var panel = new Rectangle(1500, 40, 340, 300);   // under a button on the main monitor
+        Assert.True(FlyoutPanel.OnAnotherScreen(panel, new Point(-800, 500), screens));
+        Assert.True(FlyoutPanel.OnAnotherScreen(panel, new Point(2500, 500), screens));
+        // Its own monitor: still closes it.
+        Assert.False(FlyoutPanel.OnAnotherScreen(panel, new Point(200, 900), screens));
+        // Nowhere on a monitor: as before, it goes.
+        Assert.False(FlyoutPanel.OnAnotherScreen(panel, new Point(9000, 9000), screens));
+        // A panel on the left monitor, a click on the main one.
+        Assert.True(FlyoutPanel.OnAnotherScreen(new Rectangle(-600, 40, 340, 300), new Point(100, 100), screens));
+    }
+
+    [Fact]
+    public void AnAppComingToTheFrontOnAnotherMonitorLeavesAPanelUpUntilOneOnItsOwnDoes()
+    {
+        Func<bool> other = () => true, same = () => false;
+        Func<bool> unasked = () => throw new InvalidOperationException("the monitor is not asked");
+        var J = FlyoutPanel.Judge;
+        // Another app, on another monitor: left up for it.
+        Assert.Equal(FlyoutPanel.FrontCall.LeaveUp, J(false, false, false, false, true, other));
+        Assert.Equal(FlyoutPanel.FrontCall.LeaveUp, J(false, false, false, false, false, other));
+        // The same app still in front: nothing, and its monitor is not asked again, so the
+        // pointer coming back to the panel's monitor does not close it.
+        Assert.Equal(FlyoutPanel.FrontCall.Nothing, J(false, true, false, false, true, unasked));
+        // Another app on the panel's own monitor: closed, either kind of panel.
+        Assert.Equal(FlyoutPanel.FrontCall.Close, J(false, false, false, false, true, same));
+        Assert.Equal(FlyoutPanel.FrontCall.Close, J(false, false, false, false, false, same));
+        // Gergur's own window: keeps a panel that never takes the keyboard; closes the menu, as before.
+        Assert.Equal(FlyoutPanel.FrontCall.Back, J(false, false, false, true, true, unasked));
+        Assert.Equal(FlyoutPanel.FrontCall.Close, J(false, false, false, true, false, unasked));
+        // The panel itself back in front, or nothing in front mid-switch.
+        Assert.Equal(FlyoutPanel.FrontCall.Back, J(false, false, true, false, false, unasked));
+        Assert.Equal(FlyoutPanel.FrontCall.Nothing, J(true, false, false, false, false, unasked));
+    }
+
+    [Fact]
+    public void EveryWayAPanelClosesByItselfAsksAboutTheMonitor()
+    {
+        // A pin only: the decisions are tested above; this holds that each way in asks them.
+        string root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        string panel = File.ReadAllText(Path.Combine(root, "src", "Gergur", "UI", "FlyoutPanel.cs"));
+        Assert.Contains("!OverOwnedPopup(at) && !OnAnotherScreen(at) && !InOwnPage(at))", panel);
+        Assert.Contains("JudgeFront(ownWindowsKeepIt: true);", panel);
+        Assert.Contains("BeginInvoke(() => JudgeFront(ownWindowsKeepIt: false));", panel);
+        Assert.DoesNotContain("BeginInvoke(Dismiss);", panel);
     }
 }

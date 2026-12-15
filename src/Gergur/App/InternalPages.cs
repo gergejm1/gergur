@@ -216,7 +216,7 @@ public static class InternalPages
                 // An empty list here would read "No bookmarks yet" and invite the one thing
                 // that will be refused.
                 if (s.Bookmarks.Unreadable)
-                    throw new PageRequestException($"bookmarks.json could not be read when Gergur started, so nothing here is saved this run. {BookmarkStore.WhatToDo}");
+                    throw new PageRequestException($"{s.Bookmarks.FileName} could not be read when Gergur started, so nothing here is saved this run. {BookmarkStore.WhatToDo.Replace("rename it", $"rename {s.Bookmarks.FileName}")}");
                 return s.Bookmarks.Items
                     .Select(b => new { url = b.Url, title = b.Title, addedUtc = Iso(b.AddedUtc) })
                     .ToArray();
@@ -273,6 +273,14 @@ public static class InternalPages
                 return SettingsPage.ForgetGoogleAccount(SettingsHost(s), Text(args, "site"));
             case "settings.forgetGoogleAccounts":
                 return SettingsPage.ForgetGoogleAccount(SettingsHost(s), null);
+            case "settings.addProfile":
+                return SettingsPage.ChangeProfile(SettingsHost(s), "add", null, Text(args, "name"), null);
+            case "settings.renameProfile":
+                return SettingsPage.ChangeProfile(SettingsHost(s), "rename", Text(args, "id"), Text(args, "name"), null);
+            case "settings.recolorProfile":
+                return SettingsPage.ChangeProfile(SettingsHost(s), "recolor", Text(args, "id"), null, Text(args, "color"));
+            case "settings.deleteProfile":
+                return SettingsPage.ChangeProfile(SettingsHost(s), "delete", Text(args, "id"), null, null);
 
             case "agents.list":
                 return AgentsPage.Describe(AgentsHost(s), DateTime.UtcNow);

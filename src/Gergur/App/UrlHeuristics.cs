@@ -23,9 +23,66 @@ public static class UrlHeuristics
         bool looksLikeHost = !input.Contains(' ')
             && (input.Contains('.') || input.StartsWith("localhost", StringComparison.OrdinalIgnoreCase));
         if (looksLikeHost && input.Length > 0)
-            return "https://" + input;
+            return (IsLocalHost(input) ? "http://" : "https://") + input;
 
         return Search(input, searchUrlTemplate);
+    }
+
+    /// <summary>
+    /// The same address on "www." of its host, for a typed site whose bare name does not exist
+    /// (mixamo.com has no address of its own, only www.mixamo.com), as other browsers try.
+    /// Null for anything that is not a web address on a public name, or is on www. already.
+    /// </summary>
+    internal static string? WwwAlternative(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp)
+            || uri.HostNameType != UriHostNameType.Dns
+            || uri.UserInfo.Length > 0
+            || !uri.Host.Contains('.')
+            || uri.Host.StartsWith("www.", StringComparison.OrdinalIgnoreCase)
+            || IsLocalHost(uri.Host))
+            return null;
+        return new UriBuilder(uri) { Host = "www." + uri.Host }.Uri.AbsoluteUri;
+    }
+
+    /// <summary>
+    /// Whether a typed host is on this machine or the home network: an IP address, localhost,
+    /// or a name only a local network resolves (.local, .lan, .home, .home.arpa, .internal,
+    /// .localhost). Those open over http, as in other browsers: a router's page and a dev
+    /// server usually have no https at all, and "192.168.1.1" sent to https:// was refused as
+    /// a connection that is not secure, so the person could not reach their router.
+    /// </summary>
+    internal static bool IsLocalHost(string typed)
+    {
+        // The host: up to the first path, query or fragment, without user info.
+        string rest = typed;
+        int end = rest.IndexOfAny(['/', '?', '#']);
+        if (end >= 0)
+            rest = rest[..end];
+        int at = rest.LastIndexOf('@');
+        if (at >= 0)
+            rest = rest[(at + 1)..];
+        string host;
+        if (rest.StartsWith('['))
+        {
+            int close = rest.IndexOf(']');
+            host = close > 0 ? rest[1..close] : rest;
+        }
+        else
+        {
+            int colon = rest.IndexOf(':');
+            host = colon >= 0 ? rest[..colon] : rest;
+        }
+        host = host.TrimEnd('.').ToLowerInvariant();
+        if (host.Length == 0)
+            return false;
+        if (System.Net.IPAddress.TryParse(host, out var ip))
+            return ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 || host.Count(c => c == '.') == 3;
+        if (host == "localhost")
+            return true;
+        string[] localSuffixes = [".localhost", ".local", ".lan", ".home", ".home.arpa", ".internal"];
+        return localSuffixes.Any(s => host.EndsWith(s, StringComparison.Ordinal));
     }
 
     /// <summary>

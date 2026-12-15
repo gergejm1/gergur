@@ -33,6 +33,15 @@ internal interface ISettingsHost
     /// <summary>The Google account the person signs in to each site with.</summary>
     Data.GoogleAccountStore GoogleAccounts { get; }
 
+    /// <summary>The browser profiles besides the default one.</summary>
+    Data.ProfileStore Profiles { get; }
+
+    /// <summary>How many tabs, in every window, are in the profile with this id.</summary>
+    int TabsIn(string profileId);
+
+    /// <summary>Closes every tab in the profile with this id, in every window. Done after the request has been answered.</summary>
+    void CloseTabsIn(string profileId);
+
     /// <summary>Tells every open settings page to read everything again.</summary>
     void Refresh();
 }
@@ -111,7 +120,51 @@ internal static class SettingsPage
             notSaving = settings.NotSavingBecause,
             googleAccounts = host.GoogleAccounts.Items.Select(a => new { site = a.Site, email = a.Email, namedBy = a.NamedBy }).ToArray(),
             googleAccountsUnreadable = host.GoogleAccounts.Unreadable,
+            profiles = host.Profiles.Items.Select(p => new { id = p.Id, name = p.Name, color = p.Color, tabs = host.TabsIn(p.Id) }).ToArray(),
+            profilesUnreadable = host.Profiles.Unreadable,
+            profileColors = Data.ProfileStore.Palette,
+            profileNameMax = Data.ProfileStore.MaxName,
         };
+    }
+
+    /// <summary>
+    /// A change to the profiles from the settings page: add (<paramref name="name"/>), rename
+    /// (both), recolour (<paramref name="color"/>) or delete (<paramref name="id"/> alone).
+    /// Deleting closes the profile's tabs first; its data goes at the next start.
+    /// </summary>
+    internal static object ChangeProfile(ISettingsHost host, string op, string? id, string? name, string? color)
+    {
+        try
+        {
+            switch (op)
+            {
+                case "add":
+                    host.Profiles.Add(name ?? "");
+                    break;
+                case "rename":
+                    host.Profiles.Rename(id ?? "", name ?? "");
+                    break;
+                case "recolor":
+                    host.Profiles.Recolor(id ?? "", color ?? "");
+                    break;
+                case "delete":
+                    host.Profiles.Delete(id ?? "");
+                    host.CloseTabsIn(id ?? "");
+                    break;
+                default:
+                    throw new SettingsPageException("There is no such change.");
+            }
+        }
+        catch (ArgumentException ex)
+        {
+            throw new SettingsPageException(ex.Message);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new SettingsPageException("It was not saved. " + ex.Message);
+        }
+        host.Refresh();
+        return new { };
     }
 
     /// <summary>

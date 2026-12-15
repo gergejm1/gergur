@@ -273,7 +273,7 @@ public sealed class UBlockLiteTests : IDisposable
         Assert.True(down < script.IndexOf("ytInitialPlayerResponse", down, StringComparison.Ordinal));
         Assert.True(down > script.IndexOf("module.exports", StringComparison.Ordinal), "after the node export, so the tests of the pruning still reach it");
         // A tab's script says whether it is loaded.
-        Assert.Contains("Blocking.PageCleanup.ScriptFor(Blocking.RelaxedSites.Parse(settings.RelaxedSites), Blocking.UBlockLite.LoadedId is not null)", Code("Tabs/Tab.cs"));
+        Assert.Contains("Blocking.PageCleanup.ScriptFor(Blocking.RelaxedSites.Parse(settings.RelaxedSites), Blocking.UBlockLite.IsLoadedIn(engineProfileName))", Code("Tabs/Tab.cs"));
     }
 
     // ------------------------------------------------------------------ the setting and the wiring
@@ -293,12 +293,12 @@ public sealed class UBlockLiteTests : IDisposable
         Assert.Contains("AreBrowserExtensionsEnabled = settings.UBlockLite,", env);
         Assert.Matches(@"await SiteWorkarounds\.ResetServiceWorkersOnceAsync\(webView\.CoreWebView2\);\s*(//[^\n]*\s*)*await Blocking\.UBlockLite\.EnsureLoadedOnceAsync\(webView\.CoreWebView2\.Profile, Settings\);\s*return webView;", env);
         string session = Code("App/AppSession.cs");
-        Assert.Matches(@"if \(settings\.UBlockLite\)\s*Blocking\.UBlockLite\.PromotePending\(\);\s*var env = await BrowserEnvironment\.CreateAsync\(settings\);", session);
+        Assert.Matches(@"if \(settings\.UBlockLite\)\s*Blocking\.UBlockLite\.PromotePending\(\);\s*(//[^\n]*\n\s*)*var profiles = new ProfileStore\(\);\s*profiles\.RemoveDeletedData\(BrowserEnvironment\.UserDataFolder, Settings\.DataDir\);\s*var env = await BrowserEnvironment\.CreateAsync\(settings\);", session);
         // Checked off the UI thread; engine calls come back to it.
         Assert.Contains("_ = Task.Run(() => UBlockLite.KeepCurrentAsync(() => onUi(LoadUBlockNow), first, stop));", session);
         Assert.Contains("_session.StartUBlockLite(work => ui.Post(_ => work(), null));", Code("UI/MainForm.cs"));
         // Tabs already open hand YouTube over once a first download is loaded.
-        Assert.Matches(@"await UBlockLite\.LoadNowAsync\(profile, Settings\);\s*if \(UBlockLite\.LoadedId is not null\)\s*HandOver\(\);", session);
+        Assert.Matches(@"await UBlockLite\.LoadNowAsync\(profile, Settings\);\s*if \(UBlockLite\.IsLoadedIn\(profile\.ProfileName\)\)\s*HandOver\(\);", session);
         Assert.Matches(@"private void HandOver\(\)\s*\{\s*MainForm\.ApplyLiveSettings\(this\);", session);
         // And after a load that finished late, when tabs built meanwhile kept Gergur's own code.
         Assert.Contains("UBlockLite.LoadedLate += () => onUi(HandOver);", session);

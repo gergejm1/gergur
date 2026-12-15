@@ -60,6 +60,7 @@
                 if (row) update(row, item);
             });
         });
+        renderProfiles(model);
         renderGoogle(model);
         showRestart(model.restartPending);
         notSaving.hidden = !model.notSaving;
@@ -98,7 +99,154 @@
             box.appendChild(list);
             sectionsHost.appendChild(box);
         });
+        buildProfiles();
         buildGoogle();
+    }
+
+    // Profiles: tabs in one keep their own sign-ins, cookies and saved passwords. A list of
+    // its own, like the Google accounts, with the name, the colour and Delete beside each.
+    var profileList = null;
+    var colorNames = { "#E8710A": "Orange", "#1A73E8": "Blue", "#188038": "Green", "#D93025": "Red", "#9334E6": "Purple", "#F9AB00": "Yellow", "#007B83": "Teal", "#C5221F": "Crimson" };
+
+    function buildProfiles() {
+        var id = "s-profiles";
+        var link = d.el("a", "nav-link", "Profiles");
+        link.href = "#" + id;
+        link.dataset.section = id;
+        link.addEventListener("click", function (e) {
+            e.preventDefault();
+            var target = document.getElementById(id);
+            if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+        });
+        nav.appendChild(link);
+        var box = d.el("section", "settings-section");
+        box.id = id;
+        box.dataset.searchText = "1";
+        box.appendChild(d.el("h2", "section-title", "Profiles"));
+        box.appendChild(d.el("p", "setting-desc", "A tab in a profile has its own sign-ins, cookies, site data and saved passwords, so you can be signed in to the same site as two accounts at once. Open one by right-clicking the + button or a tab. New tabs and agents' tabs are in the default profile. A profile's tabs are underlined in its colour."));
+        profileList = d.el("div", "list setting-list");
+        box.appendChild(profileList);
+        sectionsHost.appendChild(box);
+    }
+
+    function profileCall(control, op, args) {
+        control.disabled = true;
+        return g.call(op, args).then(function () { control.disabled = false; refresh(); return true; }, function (err) {
+            control.disabled = false;
+            d.toast(g.describeError(err));
+            refresh();
+            return false;
+        });
+    }
+
+    function renderProfiles(model) {
+        if (!profileList) return;
+        // Not while a name is being typed: a refresh would put the old one back under the cursor.
+        if (profileList.contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
+        d.clear(profileList);
+        if (model.profilesUnreadable) {
+            profileList.appendChild(d.el("p", "setting-note", "The list could not be read when Gergur started, so profiles cannot be added or changed until it can be. Tabs already in a profile stay in it. It is profiles.json in Gergur's data folder."));
+            return;
+        }
+        var profiles = model.profiles || [];
+        var palette = d.el("datalist");
+        palette.id = "profile-palette";
+        (model.profileColors || []).forEach(function (c) {
+            var option = d.el("option");
+            option.value = c.toLowerCase();
+            palette.appendChild(option);
+        });
+        profileList.appendChild(palette);
+        profiles.forEach(function (profile) {
+            var el = d.el("div", "setting");
+            var text = d.el("div", "setting-text");
+            var head = d.el("div", "setting-head");
+            var swatch = d.el("span", "profile-swatch");
+            swatch.style.cssText = "display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:8px;vertical-align:middle;background:" + profile.color;
+            head.appendChild(swatch);
+            head.appendChild(d.el("span", "setting-label", profile.name));
+            text.appendChild(head);
+            text.appendChild(d.el("p", "setting-desc", profile.tabs === 0 ? "No tabs open" : profile.tabs === 1 ? "1 tab open" : profile.tabs + " tabs open"));
+            var control = d.el("div", "setting-control");
+
+            var name = d.el("input", "field");
+            name.type = "text";
+            name.value = profile.name;
+            name.maxLength = model.profileNameMax || 30;
+            name.spellcheck = false;
+            name.autocomplete = "off";
+            name.setAttribute("aria-label", "Name of the profile " + profile.name);
+            name.addEventListener("keydown", function (e) {
+                if (e.key === "Enter") name.blur();
+                if (e.key === "Escape") { name.value = profile.name; name.blur(); }
+            });
+            name.addEventListener("change", function () { profileCall(name, "settings.renameProfile", { id: profile.id, name: name.value }); });
+
+            // Any colour: it marks the profile's tabs and tints the browser while one is in front.
+            // The palette is offered as suggestions in the picker.
+            var color = d.el("input", "profile-color");
+            color.type = "color";
+            color.value = profile.color.toLowerCase();
+            color.title = (colorNames[profile.color] || profile.color) + ": the colour of this profile's tabs and of the browser around them";
+            color.setAttribute("list", "profile-palette");
+            color.setAttribute("aria-label", "Colour of the profile " + profile.name);
+            color.style.cssText = "width:40px;height:30px;padding:0;border:none;background:none;cursor:pointer;vertical-align:middle";
+            color.addEventListener("change", function () { profileCall(color, "settings.recolorProfile", { id: profile.id, color: color.value }); });
+
+            var remove = d.el("button", "btn btn-sm btn-danger", "Delete");
+            remove.type = "button";
+            remove.setAttribute("aria-label", "Delete the profile " + profile.name);
+            var armed = false, disarm = null;
+            remove.addEventListener("click", function () {
+                if (!armed) {
+                    // Asked in place: a second press within a few seconds.
+                    armed = true;
+                    remove.textContent = "Press again: closes its tabs, deletes its sign-ins";
+                    disarm = window.setTimeout(function () { armed = false; remove.textContent = "Delete"; }, 4000);
+                    return;
+                }
+                window.clearTimeout(disarm);
+                armed = false;
+                profileCall(remove, "settings.deleteProfile", { id: profile.id }).then(function (ok) {
+                    if (ok) d.toast("Deleted. Its sign-ins and site data are removed the next time Gergur starts.");
+                });
+            });
+            control.appendChild(name);
+            control.appendChild(color);
+            control.appendChild(remove);
+            el.appendChild(text);
+            el.appendChild(control);
+            profileList.appendChild(el);
+        });
+
+        var add = d.el("div", "setting");
+        var addText = d.el("div", "setting-text");
+        addText.appendChild(d.el("span", "setting-label", profiles.length ? "Add a profile" : "No profiles yet"));
+        if (!profiles.length) addText.appendChild(d.el("p", "setting-desc", "Name one, Work or a second Gmail, and open tabs in it from the + button's right-click menu."));
+        var addControl = d.el("div", "setting-control");
+        var newName = d.el("input", "field");
+        newName.type = "text";
+        newName.placeholder = "Name";
+        newName.maxLength = model.profileNameMax || 30;
+        newName.spellcheck = false;
+        newName.autocomplete = "off";
+        newName.setAttribute("aria-label", "Name of the new profile");
+        var addButton = d.el("button", "btn btn-sm", "Add");
+        addButton.type = "button";
+        function addIt() {
+            if (!newName.value.trim()) { d.toast("A profile needs a name."); return; }
+            var value = newName.value;
+            newName.value = "";
+            newName.blur();
+            profileCall(addButton, "settings.addProfile", { name: value });
+        }
+        addButton.addEventListener("click", addIt);
+        newName.addEventListener("keydown", function (e) { if (e.key === "Enter") addIt(); });
+        addControl.appendChild(newName);
+        addControl.appendChild(addButton);
+        add.appendChild(addText);
+        add.appendChild(addControl);
+        profileList.appendChild(add);
     }
 
     // Google accounts: not settings but what the browser has learned, so a list of its own
@@ -397,6 +545,7 @@
         g.call("settings.list", {}).then(render, function (err) {
             built = false;
             googleList = null;
+            profileList = null;
             rows.clear();
             d.clear(nav);
             d.showError(sectionsHost, "Could not load your settings", err, refresh);

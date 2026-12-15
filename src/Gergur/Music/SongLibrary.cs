@@ -15,7 +15,14 @@ internal sealed record LearnedSong(int Id, string Key, string Title, string Arti
 /// <param name="Score">How many of the clip's landmarks agreed with it at one offset.</param>
 /// <param name="RunnerUp">The next best song's count.</param>
 /// <param name="Known">How many songs were asked.</param>
-internal sealed record Identification(LearnedSong? Song, int Score, int RunnerUp, int Known);
+internal sealed record Identification(LearnedSong? Song, int Score, int RunnerUp, int Known)
+{
+    /// <summary>Shazam was asked (<see cref="Shazam"/>): named by it, or not known to it.</summary>
+    public bool ByShazam { get; init; }
+
+    /// <summary>Named from the page's own title (a YouTube song page), not from listening.</summary>
+    public bool FromPage { get; init; }
+}
 
 /// <summary>
 /// The songs learned, as fingerprints, in <c>songs</c> in the data folder: <c>songs.json</c>

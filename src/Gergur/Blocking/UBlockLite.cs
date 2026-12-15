@@ -243,8 +243,18 @@ public static class UBlockLite
     }
 
     private static readonly object LoadGate = new();
-    private static Task? _loading;
-    private static bool _nothingToLoad;
+    // Per browser profile, by its name: an extension is installed into one profile, so each
+    // profile a tab is built in loads it for itself (see "Profiles" in CLAUDE.md).
+    private static readonly Dictionary<string, Task> _loading = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> _nothingToLoad = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> _loadedIn = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Whether it has been loaded into the profile called <paramref name="profileName"/> this run.</summary>
+    internal static bool IsLoadedIn(string profileName)
+    {
+        lock (LoadGate)
+            return _loadedIn.Contains(profileName);
+    }
 
     /// <summary>
     /// Raised, off the UI thread, when a load that ran past its wait finished after all: tabs
@@ -254,19 +264,22 @@ public static class UBlockLite
 
     /// <summary>
     /// Before a page: loads the current uBO Lite into the profile if the engine does not
-    /// already have it, and records its id. Once per run, and again only when the last try
-    /// found nothing downloaded and there is a copy now (a first download that arrived with
-    /// no tab open to load it into). Bounded, and never throws: the caller is opening a window.
+    /// already have it, and records its id. Once per run for each profile, and again only when
+    /// the last try found nothing downloaded and there is a copy now (a first download that
+    /// arrived with no tab open to load it into). Bounded, and never throws: the caller is
+    /// opening a window.
     /// </summary>
     public static Task EnsureLoadedOnceAsync(CoreWebView2Profile profile, Settings settings)
     {
         if (!settings.UBlockLite)
             return Task.CompletedTask;
+        string name = profile.ProfileName;
         lock (LoadGate)
         {
-            if (_loading is null || (_loading.IsCompleted && _nothingToLoad && VersionIn(CurrentFolder) is not null))
-                _loading = LoadAsync(profile);
-            return _loading;
+            if (!_loading.TryGetValue(name, out var loading)
+                || (loading.IsCompleted && _nothingToLoad.Contains(name) && VersionIn(CurrentFolder) is not null))
+                _loading[name] = loading = LoadAsync(profile, name);
+            return loading;
         }
     }
 
@@ -279,22 +292,29 @@ public static class UBlockLite
     {
         if (!settings.UBlockLite)
             return Task.CompletedTask;
+        string name = profile.ProfileName;
         lock (LoadGate)
         {
-            if (LoadedId is not null)
+            if (_loadedIn.Contains(name))
                 return Task.CompletedTask;
-            if (_loading is { IsCompleted: false })
-                return _loading;
-            return _loading = LoadAsync(profile);
+            if (_loading.TryGetValue(name, out var running) && !running.IsCompleted)
+                return running;
+            return _loading[name] = LoadAsync(profile, name);
         }
     }
 
-    private static async Task LoadAsync(CoreWebView2Profile profile)
+    private static async Task LoadAsync(CoreWebView2Profile profile, string name)
     {
         try
         {
             string? version = VersionIn(CurrentFolder);
-            _nothingToLoad = version is null;
+            lock (LoadGate)
+            {
+                if (version is null)
+                    _nothingToLoad.Add(name);
+                else
+                    _nothingToLoad.Remove(name);
+            }
             if (version is null)
             {
                 DebugLog.WriteAlways("uBO Lite is not downloaded yet; it is fetched in the background");
@@ -308,7 +328,7 @@ public static class UBlockLite
                 {
                     if (t.IsCompletedSuccessfully)
                     {
-                        Loaded(t.Result, version, late: true);
+                        Loaded(t.Result, version, name, late: true);
                         LoadedLate?.Invoke();
                     }
                     else
@@ -318,7 +338,7 @@ public static class UBlockLite
                 }, TaskScheduler.Default);
                 return;
             }
-            Loaded(await loading, version, late: false);
+            Loaded(await loading, version, name, late: false);
         }
         catch (Exception ex)
         {
@@ -326,12 +346,13 @@ public static class UBlockLite
         }
     }
 
-    private static void Loaded(string id, string version, bool late)
+    private static void Loaded(string id, string version, string profileName, bool late)
     {
         lock (LoadGate)
         {
             LoadedId = id;
             LoadedVersion = version;
+            _loadedIn.Add(profileName);
         }
         // The folder's version: the engine reports none of its own for an extension.
         DebugLog.WriteAlways($"uBO Lite {version} loaded{(late ? " (late)" : "")}");

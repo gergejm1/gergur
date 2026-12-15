@@ -112,6 +112,15 @@ internal sealed class SongListener
     /// </summary>
     public const int SureAtOnce = 20;
 
+    /// <summary>
+    /// The most clips one question asks Shazam about: a song not known after these (about 45 s of
+    /// it) is not, and each ask sends a fingerprint and the person's address to Apple.
+    /// </summary>
+    public const int MaxShazamAsks = 8;
+
+    /// <summary>The score given to Shazam's answer, which has none of its own: as sure as one gets.</summary>
+    public const int ShazamScore = 1000;
+
     /// <summary>Audio already heard counts as "now" for a question when it is this fresh.</summary>
     public static readonly TimeSpan FreshEnough = TimeSpan.FromSeconds(4);
 
@@ -119,6 +128,7 @@ internal sealed class SongListener
 
     private readonly Func<SongLibrary> _library;
     private readonly Func<bool> _learn;
+    private readonly ISongService? _service;
     private readonly Func<Action, Task> _background;
     private readonly TimeSpan _keepListening;
     private readonly RecentAudio _recent = new();
@@ -144,6 +154,12 @@ internal sealed class SongListener
         /// <summary>The page turned out to say itself which song it is.</summary>
         public SongInfo? Named { get; set; }
 
+        /// <summary>
+        /// Listen even where the page names its song: Shazam is asked, since a page's title is
+        /// often not the song (a compilation, a cover, a lyrics channel, a sped-up edit).
+        /// </summary>
+        public bool Listens { get; init; }
+
         public TaskCompletionSource<short[]?> Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
@@ -151,8 +167,13 @@ internal sealed class SongListener
     /// <param name="learn">Whether learning is on, read on each tick.</param>
     /// <param name="background">Runs fingerprinting off the UI thread (Task.Run); a test runs it in place.</param>
     /// <param name="keepListening">How long a question goes on; null is <see cref="KeepListening"/>, a test passes less.</param>
-    public SongListener(Func<SongLibrary> library, Func<bool> learn, Func<Action, Task>? background = null, TimeSpan? keepListening = null)
+    /// <param name="service">
+    /// Shazam, asked first about each clip while it is ready; the library answers only when it
+    /// cannot be asked (not installed, switched off, failed).
+    /// </param>
+    public SongListener(Func<SongLibrary> library, Func<bool> learn, Func<Action, Task>? background = null, TimeSpan? keepListening = null, ISongService? service = null)
     {
+        _service = service;
         _keepListening = keepListening ?? KeepListening;
         _library = library;
         _learn = learn;
@@ -253,7 +274,7 @@ internal sealed class SongListener
         foreach (var part in page.Parts)
             Take(part, info, learn, nowUtc);
 
-        if (_ask is { } named && ReferenceEquals(named.Tab, subject) && info is not null)
+        if (_ask is { } named && ReferenceEquals(named.Tab, subject) && info is not null && !named.Listens)
         {
             named.Named = info;
             named.Done.TrySetResult([]);
@@ -365,11 +386,23 @@ internal sealed class SongListener
         int clipLength = (int)(ClipSeconds * Rate);
         var library = _library();
         _asked = true;
+        // While Shazam can be asked it is, even where the page names its song: the person
+        // found answers taken from a page's title wrong (2026-11-15). The page's own name is
+        // then what is said when Shazam does not know the song or cannot be asked.
+        bool shazamOn = _service is { Ready: true };
         // The page says itself which song this is: nothing to listen for.
-        if (ReferenceEquals(_subject, tab) && tab.Url == _recentUrl && _judged is { } known)
+        if (!shazamOn && ReferenceEquals(_subject, tab) && tab.Url == _recentUrl && _judged is { } known)
             return Named(known, library, nowUtc);
-        var prepared = _background(() => library.Prepare(nowUtc));
+        // Only the page the question began on: a playlist that moved on mid-question has the
+        // next song's page up, and its name is not the song Shazam was asked about.
+        string askedOn = tab.Url;
+        Identification? PageOr(Identification? otherwise)
+            => ReferenceEquals(_subject, tab) && tab.Url == askedOn && tab.Url == _recentUrl && _judged is { } page ? Named(page, library, nowUtc) : otherwise;
+        // The library's index is built only when it may be needed: Shazam answers otherwise.
+        Task? prepared = shazamOn ? null : _background(() => library.Prepare(nowUtc));
         Identification? answer = null;
+        int shazamAsks = 0;
+        bool shazamFailed = false;
         LearnedSong? tentative = null;
         var giveUp = nowUtc + _keepListening;
         for (bool first = true; ; first = false)
@@ -384,7 +417,7 @@ internal sealed class SongListener
                 var from = first ? nowUtc : _lastTick;
                 var ask = _ask is { } waiting && ReferenceEquals(waiting.Tab, tab)
                     ? waiting
-                    : new Ask(tab, from + ListenAtMost) { Need = first ? clipLength : (int)(StepSeconds * Rate) };
+                    : new Ask(tab, from + ListenAtMost) { Need = first ? clipLength : (int)(StepSeconds * Rate), Listens = shazamOn };
                 if (!ReferenceEquals(_ask, ask))
                 {
                     _ask?.Done.TrySetResult(null);
@@ -399,10 +432,31 @@ internal sealed class SongListener
                 if (ask.Named is { } named)
                     return Named(named, library, nowUtc);
             }
-            await prepared;
             // Stopped being heard, or another question took over: what it found so far stands.
             if (clip is null)
-                return answer;
+                return answer is { ByShazam: true, Song: null } ? PageOr(answer) : answer;
+            if (!shazamFailed && shazamAsks < MaxShazamAsks && _service is { Ready: true } service && clip.Length > 0)
+            {
+                shazamAsks++;
+                var heard = await service.RecognizeAsync(clip, Rate);
+                if (heard is { Title: { } title })
+                    return new Identification(new LearnedSong(0, "shazam", title, heard.Artist ?? "", "Shazam", nowUtc, 0), ShazamScore, 0, 0) { ByShazam = true };
+                if (heard is not null)
+                {
+                    // Asked and not known: listen on, since a later part of the song may be.
+                    answer = new Identification(null, 0, 0, 0) { ByShazam = true };
+                    if (_keepListening <= TimeSpan.Zero || _lastTick >= giveUp || shazamAsks >= MaxShazamAsks)
+                        return PageOr(answer);
+                    continue;
+                }
+                // Could not be asked: a page that names its song is a better answer than a library guess.
+                if (PageOr(null) is { } fromPage)
+                    return fromPage;
+                // Could not be asked (no network, SongRec failing): the library answers this clip
+                // and the rest of the question, rather than starting SongRec again for each.
+                shazamFailed = true;
+            }
+            await (prepared ??= _background(() => library.Prepare(nowUtc)));
             var floats = ToFloats(clip);
             Identification? found = null;
             await _background(() => found = library.Identify(floats, _lastTick > nowUtc ? _lastTick : nowUtc));
@@ -426,7 +480,7 @@ internal sealed class SongListener
     }
 
     private static Identification Named(SongInfo song, SongLibrary library, DateTime nowUtc)
-        => new(new LearnedSong(0, song.Key, song.Title, song.Artist, song.Site, nowUtc, 0), 0, 0, library.Count);
+        => new(new LearnedSong(0, song.Key, song.Title, song.Artist, song.Site, nowUtc, 0), 0, 0, library.Count) { FromPage = true };
 
     internal static float[] ToFloats(short[] samples)
     {

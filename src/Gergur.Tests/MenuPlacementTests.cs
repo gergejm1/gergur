@@ -103,4 +103,45 @@ public sealed class MenuPlacementTests
 
         Assert.Equal(Primary.Left, at.X);
     }
+
+    [Fact]
+    public void ARightClickMenuWithRoomOpensAtThePoint()
+    {
+        Point at = MenuPlacement.AtPoint(new Point(500, 200), Menu, Primary);
+
+        Assert.Equal(new Point(500, 200), at);
+    }
+
+    [Fact]
+    public void ARightClickNearAMonitorsRightEdgeOpensLeftwardOnThatMonitor()
+    {
+        // A right-click on a tab 100px from the boundary: rightward would cross onto the
+        // primary, so it opens to the left of the point instead.
+        var point = new Point(-100, 20);
+
+        Point at = MenuPlacement.AtPoint(point, Menu, Left);
+
+        Assert.True(Inside(Left, at, Menu), $"the menu landed at {at}, outside {Left}.");
+        Assert.Equal(point.X - Menu.Width, at.X);
+        Assert.Equal(point.Y, at.Y);
+    }
+
+    [Fact]
+    public void ARightClickNearTheFootOpensAbove()
+    {
+        var point = new Point(500, 1000);
+
+        Point at = MenuPlacement.AtPoint(point, Menu, Primary);
+
+        Assert.True(Inside(Primary, at, Menu), $"the menu landed at {at}, outside {Primary}.");
+        Assert.Equal(point.Y - Menu.Height, at.Y);
+    }
+
+    [Fact]
+    public void ARightClickMenuWiderThanTheScreenStartsAtItsLeftEdge()
+    {
+        Point at = MenuPlacement.AtPoint(new Point(1900, 100), new Size(3000, 400), Primary);
+
+        Assert.Equal(Primary.Left, at.X);
+    }
 }

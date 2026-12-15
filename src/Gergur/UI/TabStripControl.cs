@@ -33,6 +33,35 @@ public sealed class TabStripControl : Control
     public event EventHandler<Tab>? TabClicked;
     public event EventHandler<Tab>? TabCloseClicked;
     public event EventHandler? NewTabClicked;
+    /// <summary>Raised when a tab is right-clicked, with where on the screen, for its menu.</summary>
+    public event EventHandler<(Tab Tab, Point ScreenLocation)>? TabMenuRequested;
+    /// <summary>Raised when the new tab button is right-clicked, for the profiles to open one in.</summary>
+    public event EventHandler<Point>? NewTabMenuRequested;
+
+    /// <summary>The colour of a browser profile's tabs, by its id; null for the default profile, which is not marked.</summary>
+    [System.ComponentModel.Browsable(false)]
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public Func<string, Color?> ProfileColor { get; set; } = _ => null;
+
+    /// <summary>
+    /// The strip's own colours tinted for the browser profile of the tab in front: its
+    /// background, and the active tab's fill, which is the toolbar's. Null for the theme's.
+    /// </summary>
+    [System.ComponentModel.Browsable(false)]
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public (Color Strip, Color Active)? Tint
+    {
+        get => _tint;
+        set
+        {
+            if (_tint == value)
+                return;
+            _tint = value;
+            BackColor = value?.Strip ?? Theme.TabStripBg;
+            Invalidate();
+        }
+    }
+    private (Color Strip, Color Active)? _tint;
     /// <summary>Raised when a tab is dragged to a new position (fromIndex, toIndex).</summary>
     public event EventHandler<(int From, int To)>? TabReordered;
     /// <summary>Raised when a tab is dropped clear of the strip: it lands in whatever
@@ -171,7 +200,7 @@ public sealed class TabStripControl : Control
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
-        g.Clear(Theme.TabStripBg);
+        g.Clear(_tint?.Strip ?? Theme.TabStripBg);
         _tabRects.Clear();
         _closeRects.Clear();
 
@@ -367,7 +396,7 @@ public sealed class TabStripControl : Control
             // Rounded at the top and square at the bottom edge, in the toolbar's colour, so
             // the tab and the toolbar under it are one surface.
             using var path = TopRounded(rect, S(9));
-            using var brush = new SolidBrush(Theme.TabActiveFill);
+            using var brush = new SolidBrush(_tint?.Active ?? Theme.TabActiveFill);
             g.FillPath(brush, path);
             // The crimson mark that says which tab this is, short and centred on the top.
             int markWidth = Math.Min(S(28), rect.Width / 3);
@@ -386,6 +415,16 @@ public sealed class TabStripControl : Control
         int pad = S(12);
         int iconSize = S(16);
         int textLeft = rect.Left + pad;
+
+        // A tab in a browser profile other than the default is underlined in its colour, so
+        // which account a page is signed in as shows at a glance.
+        if (ProfileColor(tab.Profile) is { } profileColor)
+        {
+            int bottom = isActive ? rect.Bottom - S(3) : rect.Bottom - S(6);
+            using var line = new SolidBrush(profileColor);
+            using var linePath = RoundedRect(Rectangle.FromLTRB(rect.Left + S(8), bottom, rect.Right - S(8), bottom + S(3)), S(1));
+            g.FillPath(line, linePath);
+        }
 
         if (tab.Favicon is { } favicon)
         {
@@ -594,6 +633,11 @@ public sealed class TabStripControl : Control
             NewTabClicked?.Invoke(this, EventArgs.Empty);
             return;
         }
+        if (e.Button == MouseButtons.Right && _newTabRect.Contains(e.Location))
+        {
+            NewTabMenuRequested?.Invoke(this, PointToScreen(e.Location));
+            return;
+        }
 
         int index = HitTestTab(e.Location);
         if (index < 0 || index >= tabs.Count)
@@ -603,6 +647,11 @@ public sealed class TabStripControl : Control
         if (e.Button == MouseButtons.Middle)
         {
             TabCloseClicked?.Invoke(this, tab);
+            return;
+        }
+        if (e.Button == MouseButtons.Right)
+        {
+            TabMenuRequested?.Invoke(this, (tab, PointToScreen(e.Location)));
             return;
         }
         if (e.Button == MouseButtons.Left)

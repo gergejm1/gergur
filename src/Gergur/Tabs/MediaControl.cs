@@ -211,6 +211,18 @@ internal static class MediaControl
     /// Presses one of the site's buttons, or plays and pauses its media directly when it gave
     /// none, and on YouTube presses its player's own next and previous when the handlers are
     /// not there. Answers what it did ("play", "pause", "next", "previous") or "none".
+    ///
+    /// A site's handler is not trusted to have done it. YouTube's can be left over from a song
+    /// gone by and then does nothing at all: measured on 2026-11-14 with every play, pause and
+    /// handler call on the page logged, the panel's pause ran the handler and nothing paused,
+    /// and once a next did nothing either. So a pause that left media playing pauses it, a play
+    /// that left the one piece of media paused plays it (only one, since a handler may have
+    /// started something else that is not in the page yet), and a next on YouTube that has not
+    /// moved the page on 3 s later presses the player's own Next, unless it is still on its way
+    /// there (loading, seeking, an ad): a song change slower than that with none of those showing
+    /// would be skipped twice, which is the risk taken. Nothing is pressed for a page with no media
+    /// loaded. Previous is left alone: the site's previous may rightly start the song again, and
+    /// pressing again would go back one.
     /// </summary>
     internal static string CommandScript(MediaAction action)
     {
@@ -234,7 +246,31 @@ internal static class MediaControl
               let act = action;
               if (act === 'toggle') act = (playing.length > 0 || (session && session.playbackState === 'playing')) ? 'pause' : 'play';
               const handler = act === 'next' ? 'nexttrack' : act === 'previous' ? 'previoustrack' : act;
-              try { if (api && api.run(handler)) return act; } catch (e) { }
+              const was = loaded[0];
+              const at = { href: String(location.href), src: was ? was.currentSrc : '', time: was ? was.currentTime : 0 };
+              let ran = false;
+              try { ran = !!(api && api.run(handler)); } catch (e) { }
+              if (ran) {
+                const still = loaded.filter(m => !m.paused && !m.ended);
+                if (act === 'pause') still.forEach(m => m.pause());
+                if (act === 'play' && still.length === 0 && loaded.length === 1) {
+                  const p = loaded[0].play();
+                  if (p && p.catch) p.catch(() => { });
+                }
+                if (act === 'next' && at.src && ytButton('.ytp-next-button')) {
+                  setTimeout(() => {
+                    const now = Array.from(document.querySelectorAll('video, audio')).find(m => (m.currentSrc || m.srcObject) && m.readyState > 0);
+                    const moved = String(location.href) !== at.href || (now ? now.currentSrc : '') !== at.src || (now && now.currentTime < at.time - 1);
+                    // Still on its way (loading, seeking, an ad between songs) is the handler working: a press now would skip two.
+                    const player = document.querySelector('#movie_player');
+                    const busy = !now || now.seeking || now.readyState < 3 || (player && /(^|\s)ad-(showing|interrupting)(\s|$)/.test(player.className || ''));
+                    if (moved || busy) return;
+                    const b = ytButton('.ytp-next-button');
+                    if (b) b.click();
+                  }, 3000);
+                }
+                return act;
+              }
               const button = act === 'next' ? ytButton('.ytp-next-button') : act === 'previous' ? ytButton('.ytp-prev-button') : null;
               if (button) { button.click(); return act; }
               if (act === 'pause') { playing.forEach(m => m.pause()); return playing.length > 0 ? act : 'none'; }

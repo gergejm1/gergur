@@ -62,6 +62,10 @@ internal static class SettingsPatch
         nameof(Settings.DisableSiteIsolation),
         // Sends the names of artists the person plays to another company, long after the agent has gone.
         nameof(Settings.BuildSongLibrary),
+        // Sends a fingerprint of whatever a tab plays to Shazam.
+        nameof(Settings.ShazamSongs),
+        // Hands every shop page the person looks at to another program, which keeps it.
+        nameof(Settings.PriceCheck),
         // Whether traffic goes through the tunnel, which profile, and what skips it.
         // "VpnBypassHosts": "*" sends everything around it while GET /settings still
         // reports the vpn as on and the status bar still shows it, so the browser would

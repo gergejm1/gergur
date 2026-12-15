@@ -25,7 +25,8 @@ public sealed class MediaScriptTests
         // A page: host, media elements as [paused, readyState], YouTube buttons as {selector: 'shown'|'hidden'|'disabled'}.
         function page(host, elements, buttons) {
           const calls = [];
-          const ctx = vm.createContext({ calls });
+          const timers = [];
+          const ctx = vm.createContext({ calls, setTimeout: (f, ms) => { timers.push({ f, ms }); return timers.length; } });
           vm.runInContext(`
             var window = globalThis;
             class MediaSession {
@@ -38,7 +39,7 @@ public sealed class MediaScriptTests
               }
             }
             var navigator = { mediaSession: new MediaSession() };
-            var location = { hostname: ${JSON.stringify(host)} };
+            var location = { hostname: ${JSON.stringify(host)}, href: 'https://' + ${JSON.stringify(host)} + '/watch?v=a' };
             class Media {
               constructor(paused, readyState) { this.paused = paused; this.ended = false; this.readyState = readyState; this.currentSrc = 'blob:x'; this.currentTime = 42; }
               play() { this.paused = false; calls.push('element play'); return Promise.resolve(); }
@@ -58,6 +59,8 @@ public sealed class MediaScriptTests
           `, ctx);
           return {
             calls,
+            timers,
+            later: () => { const due = timers.splice(0); due.forEach(t => t.f()); return due.map(t => t.ms); },
             run: code => vm.runInContext(code, ctx),
             read: () => JSON.parse(JSON.stringify(vm.runInContext(READ, ctx))),
             command: action => vm.runInContext(COMMAND[action], ctx)
@@ -149,6 +152,72 @@ public sealed class MediaScriptTests
           results.disabled = { next: off.read().next, press: off.command('next') };
         }
 
+        // A handler left over from a song gone by does nothing: what was asked is made sure of.
+        {
+          const stale = page('www.youtube.com', [[false, 4]], { '.ytp-next-button': 'shown' });
+          stale.run(HOOK);
+          stale.run(`for (const a of ['play', 'pause', 'nexttrack']) navigator.mediaSession.setActionHandler(a, () => calls.push('stale ' + a))`);
+          const pause = stale.command('pause');
+          const pausedAfter = stale.run('media[0].paused');
+          const play = stale.command('play');
+          const playingAfter = !stale.run('media[0].paused');
+          const next = stale.command('next');
+          const clickedAtOnce = stale.calls.filter(c => c.startsWith('clicked')).length;
+          const waited = stale.later();
+          results.stale = { pause, pausedAfter, play, playingAfter, next, clickedAtOnce, waited, calls: stale.calls.filter(c => !c.startsWith('native')) };
+
+          // A handler that works is not done twice: the next that moved the page on is not pressed again.
+          const good = page('www.youtube.com', [[false, 4]], { '.ytp-next-button': 'shown' });
+          good.run(HOOK);
+          good.run(`navigator.mediaSession.setActionHandler('pause', () => media[0].pause()); navigator.mediaSession.setActionHandler('nexttrack', () => { location.href = 'https://www.youtube.com/watch?v=b'; })`);
+          good.command('pause');
+          good.command('next');
+          good.later();
+          // Nor when the page moved on by starting the next song in the same element, same address.
+          const same = page('www.youtube.com', [[false, 4]], { '.ytp-next-button': 'shown' });
+          same.run(HOOK);
+          same.run(`navigator.mediaSession.setActionHandler('nexttrack', () => { media[0].currentTime = 0; })`);
+          same.command('next');
+          same.later();
+          // Play with two pieces of media and a handler that did nothing: which one is not guessed.
+          const two = page('example.com', [[true, 4], [true, 4]], {});
+          two.run(HOOK);
+          two.run(`navigator.mediaSession.setActionHandler('play', () => calls.push('site play'))`);
+          two.command('play');
+          // Previous is never pressed again, and a page that is not YouTube gets no Next pressed.
+          const prev = page('www.youtube.com', [[false, 4]], { '.ytp-prev-button': 'shown', '.ytp-next-button': 'shown' });
+          prev.run(HOOK);
+          prev.run(`navigator.mediaSession.setActionHandler('previoustrack', () => calls.push('site previous')); navigator.mediaSession.setActionHandler('nexttrack', () => calls.push('site next'))`);
+          prev.command('previous');
+          const other = page('example.com', [[false, 4]], {});
+          other.run(HOOK);
+          other.run(`navigator.mediaSession.setActionHandler('nexttrack', () => calls.push('site next'))`);
+          other.command('next');
+          // Nothing loaded: nothing to judge by, so nothing waits to press Next.
+          const empty = page('www.youtube.com', [[false, 0]], { '.ytp-next-button': 'shown' });
+          empty.run(HOOK);
+          empty.run(`navigator.mediaSession.setActionHandler('nexttrack', () => calls.push('site next'))`);
+          empty.command('next');
+          // Still on its way to the next song (seeking, loading): the site is left to it.
+          const onItsWay = ['seeking', 'loading'].map(how => {
+            const p = page('www.youtube.com', [[false, 4]], { '.ytp-next-button': 'shown' });
+            p.run(HOOK);
+            p.run(`navigator.mediaSession.setActionHandler('nexttrack', () => { ${how === 'seeking' ? 'media[0].seeking = true' : 'media[0].readyState = 1'}; })`);
+            p.command('next');
+            p.later();
+            return p.calls.filter(c => c.startsWith('clicked')).length;
+          });
+          results.notTwice = {
+            empty: empty.timers.length,
+            onItsWay,
+            good: good.calls.filter(c => c.startsWith('element') || c.startsWith('clicked')),
+            same: same.calls.filter(c => c.startsWith('clicked')),
+            two: two.calls.filter(c => !c.startsWith('native')),
+            prev: prev.calls.filter(c => !c.startsWith('native')).concat(prev.later().map(ms => 'timer ' + ms)),
+            other: other.timers.length
+          };
+        }
+
         // Without the engine's MediaSession the hook stands aside and the scripts still answer.
         {
           const ctx = vm.createContext({});
@@ -235,6 +304,35 @@ public sealed class MediaScriptTests
         Assert.True(r.GetProperty("playing").GetBoolean());
         Assert.Equal("pause", r.GetProperty("toggle").GetString());
         Assert.Equal(["site pause"], r.GetProperty("calls").EnumerateArray().Select(e => e.GetString()));
+    }
+
+    [Fact]
+    public void AHandlerLeftOverFromASongGoneByIsMadeUpFor()
+    {
+        var r = Of("stale");
+        Assert.Equal("pause", r.GetProperty("pause").GetString());
+        Assert.True(r.GetProperty("pausedAfter").GetBoolean());
+        Assert.Equal("play", r.GetProperty("play").GetString());
+        Assert.True(r.GetProperty("playingAfter").GetBoolean());
+        Assert.Equal("next", r.GetProperty("next").GetString());
+        // Next waits for the site first: its own button only once the page has not moved on.
+        Assert.Equal(0, r.GetProperty("clickedAtOnce").GetInt32());
+        Assert.Equal([3000], r.GetProperty("waited").EnumerateArray().Select(e => e.GetInt32()));
+        Assert.Equal(["stale pause", "element pause", "stale play", "element play", "stale nexttrack", "clicked .ytp-next-button"],
+            r.GetProperty("calls").EnumerateArray().Select(e => e.GetString()));
+    }
+
+    [Fact]
+    public void AHandlerThatWorksIsNeverDoneTwice()
+    {
+        var r = Of("notTwice");
+        Assert.Equal(["element pause"], r.GetProperty("good").EnumerateArray().Select(e => e.GetString()));
+        Assert.Empty(r.GetProperty("same").EnumerateArray());
+        Assert.Equal(["site play"], r.GetProperty("two").EnumerateArray().Select(e => e.GetString()));
+        Assert.Equal(["site previous"], r.GetProperty("prev").EnumerateArray().Select(e => e.GetString()));
+        Assert.Equal(0, r.GetProperty("other").GetInt32());
+        Assert.Equal(0, r.GetProperty("empty").GetInt32());
+        Assert.Equal([0, 0], r.GetProperty("onItsWay").EnumerateArray().Select(e => e.GetInt32()));
     }
 
     [Fact]
